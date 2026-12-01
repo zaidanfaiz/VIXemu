@@ -5,6 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -213,7 +214,11 @@ fn dispatch_hle_and_spawn_threads(
     log_path: &Arc<PathBuf>,
     status: &Arc<Mutex<String>>,
     seen_unimpl: &Arc<Mutex<HashSet<u32>>>,
+    stop_flag: &Arc<AtomicBool>,
 ) -> HleStep {
+    if stop_flag.load(Ordering::Relaxed) {
+        return HleStep::Exit(0);
+    }
     let Some(entry) = tramps
         .lock()
         .ok()
@@ -308,6 +313,7 @@ fn dispatch_hle_and_spawn_threads(
             Arc::clone(log_path),
             Arc::clone(status),
             Arc::clone(seen_unimpl),
+            Arc::clone(stop_flag),
         );
     }
 
@@ -344,6 +350,7 @@ fn spawn_guest_worker_thread(
     log_path: Arc<PathBuf>,
     status: Arc<Mutex<String>>,
     seen_unimpl: Arc<Mutex<HashSet<u32>>>,
+    stop_flag: Arc<AtomicBool>,
 ) {
     let _ = thread::Builder::new()
         .name(format!("vixemu-t{}", pt.tid))
@@ -387,7 +394,7 @@ fn spawn_guest_worker_thread(
             };
             let _ = jit.run_thread_with_hle(&mut ctx, &mut |id, c| {
                 dispatch_hle_and_spawn_threads(
-                    &label, id, c, &hle_arc, &tramps, &threads, &jit, &log_path, &status, &seen_unimpl,
+                    &label, id, c, &hle_arc, &tramps, &threads, &jit, &log_path, &status, &seen_unimpl, &stop_flag,
                 )
             });
             if let (Ok(mut hle), Ok(mut tp)) = (hle_arc.lock(), threads.lock()) {
@@ -489,6 +496,7 @@ fn run_guest_main(
     let threads_arc = Arc::new(Mutex::new(threads));
     let log_arc = Arc::new(log_path.to_path_buf());
     let seen_unimpl = Arc::new(Mutex::new(HashSet::new()));
+    let stop_flag = Arc::new(AtomicBool::new(false));
 
     let mut ctx = CpuContext {
         rip: mapped.entry_va,
@@ -514,9 +522,10 @@ fn run_guest_main(
 
     let outcome = jit.run_thread_with_hle(&mut ctx, &mut |id, c| {
         dispatch_hle_and_spawn_threads(
-            label, id, c, &hle_arc, &tramps_arc, &threads_arc, &jit, &log_arc, status, &seen_unimpl,
+            label, id, c, &hle_arc, &tramps_arc, &threads_arc, &jit, &log_arc, status, &seen_unimpl, &stop_flag,
         )
     });
+    stop_flag.store(true, Ordering::Relaxed);
 
     let (calls, unimpl) = hle_arc
         .lock()
@@ -527,7 +536,15 @@ fn run_guest_main(
         Ok(ExitReason::ThreadExit { code }) => format!("{label}:OK CALLS:{calls} EXIT:{code}"),
         Ok(ExitReason::NotAttached) => format!("{label}:FEX_STUB"),
         Ok(ExitReason::Fault { addr, rip }) => {
-            append_log(log_path, &format!("Guest fault at addr={addr:#x} rip={rip:#x}"));
+            let last_sym = tramps_arc
+                .lock()
+                .ok()
+                .and_then(|t| t.lookup(rip & !0xFu64).map(|e| format!("{}!{}", e.dll, e.symbol)))
+                .unwrap_or_else(|| "guest".to_owned());
+            append_log(
+                log_path,
+                &format!("Guest fault at addr={addr:#x} rip={rip:#x} (last_hle={last_sym})"),
+            );
             format!("{label}:FAULT CALLS:{calls}")
         }
         Ok(other) => format!("{label}:{other:?} CALLS:{calls}"),

@@ -13,6 +13,7 @@
 
 #include <csetjmp>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -154,6 +155,7 @@ struct VixemuFexHandle {
     FEXCore::Core::CPUState::gdt_segment ldt[32]{};
     std::unique_ptr<VixemuSignalDelegator> signal_delegator;
     std::unique_ptr<VixemuSyscallHandler> syscall_handler;
+    std::mutex thread_mu;
     fextl::unique_ptr<FEXCore::Context::Context> ctx;
 };
 
@@ -269,7 +271,11 @@ int32_t vixemu_fex_run_with_hle(
     uintptr_t callret_top = reinterpret_cast<uintptr_t>(callret_stack.get()) + (128 * 1024);
     state.callret_sp = static_cast<uint64_t>(callret_top & ~15ULL);
 
-    auto* thread = handle->ctx->CreateThread(&state);
+    FEXCore::Core::InternalThreadState* thread = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(handle->thread_mu);
+        thread = handle->ctx->CreateThread(&state);
+    }
     if (thread == nullptr) {
         return VIXEMU_EXIT_FAULT;
     }
@@ -293,7 +299,10 @@ int32_t vixemu_fex_run_with_hle(
     g_active_cb = nullptr;
     g_active_userdata = nullptr;
 
-    handle->ctx->DestroyThread(thread);
+    {
+        std::lock_guard<std::mutex> lock(handle->thread_mu);
+        handle->ctx->DestroyThread(thread);
+    }
     return result;
 }
 
@@ -361,7 +370,7 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
         uint64_t grip = g_active_ctx ? g_active_ctx->rip : 0;
         uint64_t grsp = g_active_ctx ? g_active_ctx->rsp : 0;
         uint32_t insn = 0;
-        uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0, x8 = 0, x28 = 0, lr = 0, sp = 0;
+        uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0, x4 = 0, x5 = 0, x6 = 0, x7 = 0, x8 = 0, x28 = 0, lr = 0, sp = 0, frame_rip = 0;
         uint64_t pc_off = (dli.dli_fbase && pc >= reinterpret_cast<uintptr_t>(dli.dli_fbase))
             ? (pc - reinterpret_cast<uintptr_t>(dli.dli_fbase)) : 0;
         const char* pc_dso = dli.dli_fname ? dli.dli_fname : "anon";
@@ -374,8 +383,15 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
             x1 = static_cast<uint64_t>(mc.regs[1]);
             x2 = static_cast<uint64_t>(mc.regs[2]);
             x3 = static_cast<uint64_t>(mc.regs[3]);
+            x4 = static_cast<uint64_t>(mc.regs[4]);
+            x5 = static_cast<uint64_t>(mc.regs[5]);
+            x6 = static_cast<uint64_t>(mc.regs[6]);
+            x7 = static_cast<uint64_t>(mc.regs[7]);
             x8 = static_cast<uint64_t>(mc.regs[8]);
             x28 = static_cast<uint64_t>(mc.regs[28]);
+            if (x28 >= 0x10000) {
+                frame_rip = reinterpret_cast<const FEXCore::Core::CpuStateFrame*>(x28)->State.rip;
+            }
             lr = static_cast<uint64_t>(mc.regs[30]);
             sp = static_cast<uint64_t>(mc.sp);
             if (pc >= 0x1000 && (pc & 3) == 0) {
@@ -392,8 +408,8 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
 #endif
         char buf[1024];
         int n = snprintf(buf, sizeof(buf),
-            "[GUEST FAULT] sig=%d pc=0x%llx (%s+0x%llx) insn=0x%08x addr=0x%llx guest_rip=0x%llx guest_rsp=0x%llx\n"
-            "[GUEST REGS] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x8=0x%llx x28=0x%llx sp=0x%llx lr=%s+0x%llx\n",
+            "[GUEST FAULT] sig=%d pc=0x%llx (%s+0x%llx) insn=0x%08x addr=0x%llx guest_rip=0x%llx frame_rip=0x%llx guest_rsp=0x%llx\n"
+            "[GUEST REGS] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx x8=0x%llx x28=0x%llx lr=%s+0x%llx\n",
             sig,
             static_cast<unsigned long long>(pc),
             pc_dso,
@@ -401,14 +417,18 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
             insn,
             static_cast<unsigned long long>(addr),
             static_cast<unsigned long long>(grip),
+            static_cast<unsigned long long>(frame_rip),
             static_cast<unsigned long long>(grsp),
             static_cast<unsigned long long>(x0),
             static_cast<unsigned long long>(x1),
             static_cast<unsigned long long>(x2),
             static_cast<unsigned long long>(x3),
+            static_cast<unsigned long long>(x4),
+            static_cast<unsigned long long>(x5),
+            static_cast<unsigned long long>(x6),
+            static_cast<unsigned long long>(x7),
             static_cast<unsigned long long>(x8),
             static_cast<unsigned long long>(x28),
-            static_cast<unsigned long long>(sp),
             lr_dso,
             static_cast<unsigned long long>(lr_off));
         if (n > 0) {
