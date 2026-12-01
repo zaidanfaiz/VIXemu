@@ -68,6 +68,8 @@ public:
         }
 
         Frame->State.gregs[FEXCore::X86State::REG_RAX] = g_active_ctx->rax;
+        // Advance guest RIP past the 2-byte `syscall` (`0F 05`) onto `ret` (`C3`).
+        Frame->State.rip += 2;
 
         if (action == VIXEMU_EXIT_THREAD_EXIT || action == VIXEMU_EXIT_FAULT) {
             g_exit_reason = action;

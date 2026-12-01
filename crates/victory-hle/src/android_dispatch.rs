@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use victory_gpu::vulkan::Budget;
 
@@ -342,6 +342,17 @@ impl HleDispatcher {
             }
 
             // --- Timing ---
+            "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime" => {
+                if args.rcx != 0 {
+                    let unix_ns = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(0);
+                    let filetime = (unix_ns / 100).saturating_add(116_444_736_000_000_000);
+                    let _ = self.vm.write_u64(args.rcx, filetime);
+                }
+                HleOutcome::Return(0)
+            }
             "QueryPerformanceCounter" => {
                 let ticks = (self.start_time.elapsed().as_nanos() / 100) as u64;
                 if args.rcx != 0 {
