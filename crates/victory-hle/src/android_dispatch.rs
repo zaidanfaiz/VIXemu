@@ -626,6 +626,92 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(0)
             }
+            "GetLogicalProcessorInformation" => {
+                // 8 cores + 1 NUMA node + 1 L3 cache + 1 package = 11 * 32 = 352 bytes.
+                const ENTRY_SIZE: usize = 32;
+                const TOTAL_ENTRIES: usize = 11;
+                const REQUIRED_LEN: u32 = (ENTRY_SIZE * TOTAL_ENTRIES) as u32;
+                if args.rdx == 0 {
+                    self.last_error = 87; // ERROR_INVALID_PARAMETER
+                    return HleOutcome::Return(0);
+                }
+                let cap = self.vm.read_u32(args.rdx).unwrap_or(0);
+                let _ = self.vm.write_u32(args.rdx, REQUIRED_LEN);
+                if args.rcx == 0 || cap < REQUIRED_LEN {
+                    self.last_error = 122; // ERROR_INSUFFICIENT_BUFFER
+                    return HleOutcome::Return(0);
+                }
+                let mut buf = [0u8; ENTRY_SIZE * TOTAL_ENTRIES];
+                // 8 physical cores (RelationProcessorCore = 0)
+                for i in 0..8usize {
+                    let off = i * ENTRY_SIZE;
+                    buf[off..off + 8].copy_from_slice(&(1u64 << i).to_le_bytes());
+                    buf[off + 8..off + 12].copy_from_slice(&0u32.to_le_bytes());
+                }
+                // 1 NUMA node (RelationNumaNode = 1)
+                let numa = 8 * ENTRY_SIZE;
+                buf[numa..numa + 8].copy_from_slice(&0xFFu64.to_le_bytes());
+                buf[numa + 8..numa + 12].copy_from_slice(&1u32.to_le_bytes());
+                // 1 L3 unified cache (RelationCache = 2, 8 MiB, 64B line)
+                let cache = 9 * ENTRY_SIZE;
+                buf[cache..cache + 8].copy_from_slice(&0xFFu64.to_le_bytes());
+                buf[cache + 8..cache + 12].copy_from_slice(&2u32.to_le_bytes());
+                buf[cache + 16] = 3; // Level 3
+                buf[cache + 17] = 16; // Associativity
+                buf[cache + 18..cache + 20].copy_from_slice(&64u16.to_le_bytes());
+                buf[cache + 20..cache + 24]
+                    .copy_from_slice(&(8u32 * 1024 * 1024).to_le_bytes());
+                // 1 processor package (RelationProcessorPackage = 3)
+                let pkg = 10 * ENTRY_SIZE;
+                buf[pkg..pkg + 8].copy_from_slice(&0xFFu64.to_le_bytes());
+                buf[pkg + 8..pkg + 12].copy_from_slice(&3u32.to_le_bytes());
+
+                let _ = self.vm.write_bytes(args.rcx, &buf);
+                self.last_error = 0;
+                HleOutcome::Return(1)
+            }
+            "GetActiveProcessorCount" | "GetMaximumProcessorCount" => HleOutcome::Return(8),
+            "GetActiveProcessorGroupCount" | "GetMaximumProcessorGroupCount" => {
+                HleOutcome::Return(1)
+            }
+            "GetCurrentProcessorNumber" => HleOutcome::Return(0),
+            "GetCurrentProcessorNumberEx" => {
+                if args.rcx != 0 {
+                    let _ = self.vm.write_u32(args.rcx, 0);
+                }
+                HleOutcome::Return(0)
+            }
+            "GlobalMemoryStatusEx" => {
+                if args.rcx != 0 {
+                    let mut buf = [0u8; 64];
+                    buf[0..4].copy_from_slice(&64u32.to_le_bytes());
+                    buf[4..8].copy_from_slice(&35u32.to_le_bytes());
+                    buf[8..16].copy_from_slice(&(10u64 * 1024 * 1024 * 1024).to_le_bytes());
+                    buf[16..24].copy_from_slice(&(6u64 * 1024 * 1024 * 1024).to_le_bytes());
+                    buf[24..32].copy_from_slice(&(12u64 * 1024 * 1024 * 1024).to_le_bytes());
+                    buf[32..40].copy_from_slice(&(8u64 * 1024 * 1024 * 1024).to_le_bytes());
+                    buf[40..48].copy_from_slice(&(128u64 * 1024 * 1024 * 1024).to_le_bytes());
+                    buf[48..56].copy_from_slice(&(100u64 * 1024 * 1024 * 1024).to_le_bytes());
+                    let _ = self.vm.write_bytes(args.rcx, &buf);
+                }
+                HleOutcome::Return(1)
+            }
+            "TitleMemoryStatus" => {
+                if args.rcx != 0 {
+                    let total: u64 = 10 * 1024 * 1024 * 1024;
+                    let used = self.vm.committed_bytes().min(total);
+                    let avail = total.saturating_sub(used);
+                    let mut buf = [0u8; 64];
+                    buf[0..4].copy_from_slice(&64u32.to_le_bytes());
+                    buf[8..16].copy_from_slice(&total.to_le_bytes());
+                    buf[16..24].copy_from_slice(&avail.to_le_bytes());
+                    buf[40..48].copy_from_slice(&avail.to_le_bytes());
+                    buf[48..56].copy_from_slice(&used.to_le_bytes());
+                    buf[56..64].copy_from_slice(&avail.to_le_bytes());
+                    let _ = self.vm.write_bytes(args.rcx, &buf);
+                }
+                HleOutcome::Return(1)
+            }
 
             // --- TLS ---
             "TlsAlloc" => {

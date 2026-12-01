@@ -137,7 +137,7 @@ impl VmBudget {
     pub const fn phone() -> Self {
         Self {
             max_reserve_bytes: 128 * 1024 * 1024 * 1024,
-            max_commit_bytes: 6 * 1024 * 1024 * 1024,
+            max_commit_bytes: 10 * 1024 * 1024 * 1024,
             max_regions: 8192,
         }
     }
