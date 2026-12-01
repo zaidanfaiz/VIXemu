@@ -25,6 +25,7 @@ use victory_pe::ImageInfo;
 /// Upper safety ceiling for reading a PE executable into `ImageInfo::parse`.
 const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
 static POST_GI_TRACE: AtomicU32 = AtomicU32::new(0);
+static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Parsed launcher settings from `victory/launcher.cfg`.
 pub struct LauncherCfg {
@@ -290,13 +291,29 @@ fn dispatch_hle_and_spawn_threads(
         let traced = POST_GI_TRACE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
             .is_ok();
-        if hle.call_count <= 64 || first_unimpl || traced || (is_milestone && hle.call_count <= 200_000) {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let heartbeat = hle.call_count > 36_000
+            && now_secs.saturating_sub(LAST_HB_SECS.load(Ordering::Relaxed)) >= 2
+            && LAST_HB_SECS
+                .compare_exchange(
+                    LAST_HB_SECS.load(Ordering::Relaxed),
+                    now_secs,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok();
+        if hle.call_count <= 64 || first_unimpl || traced || heartbeat || (is_milestone && hle.call_count <= 200_000) {
             let tag = if is_unimpl {
                 "UNIMPL"
             } else if is_milestone && hle.call_count > 64 {
                 "MILESTONE"
             } else if traced && hle.call_count > 64 {
                 "TRACE"
+            } else if heartbeat {
+                "HB"
             } else {
                 "HLE"
             };
@@ -306,6 +323,12 @@ fn dispatch_hle_and_spawn_threads(
                 let s1 = hle.read_cstr_pub(args.rcx, 64);
                 let s2 = hle.read_cstr_pub(args.rdx, 64);
                 format!(" s1={s1:?} s2={s2:?} n={}", args.r8)
+            } else if matches!(entry.symbol.as_str(), "CreateFileW" | "CreateFile2") {
+                let p = hle.vm.read_utf16_z(args.rcx, 256).unwrap_or_default();
+                format!(" path={p:?}")
+            } else if entry.symbol == "CreateFileA" {
+                let p = hle.read_cstr_pub(args.rcx, 256);
+                format!(" path={p:?}")
             } else {
                 String::new()
             };
