@@ -22,6 +22,7 @@
 #![cfg(target_os = "android")]
 
 mod boot;
+mod gamepad;
 mod render;
 mod shader;
 mod title;
@@ -43,6 +44,7 @@ const POLL: Duration = Duration::from_millis(16);
 struct Host {
     window: Option<NativeWindow>,
     renderer: Option<Renderer>,
+    gamepad: gamepad::VirtualGamepad,
     resized: bool,
     running: bool,
 }
@@ -52,6 +54,7 @@ impl Host {
         Host {
             window: None,
             renderer: None,
+            gamepad: gamepad::VirtualGamepad::new(),
             resized: false,
             running: true,
         }
@@ -168,17 +171,35 @@ impl Host {
         let Ok(mut events) = app.input_events_iter() else {
             return;
         };
+        let (w, h) = self
+            .window
+            .as_ref()
+            .map(|win| {
+                let (w, h) = size_of(win);
+                (w as f32, h as f32)
+            })
+            .unwrap_or((1.0, 1.0));
+        let mut changed = false;
         while events.next(|event| match event {
             InputEvent::MotionEvent(motion) => {
-                tracing::trace!(action = ?motion.action(), "touch");
+                if self.gamepad.on_motion(&motion, w, h) {
+                    changed = true;
+                }
                 InputStatus::Handled
             }
             InputEvent::KeyEvent(key) => {
-                tracing::trace!(key = ?key.key_code(), "key");
+                if self.gamepad.on_key(&key) {
+                    changed = true;
+                }
                 InputStatus::Handled
             }
             _ => InputStatus::Unhandled,
         }) {}
+        if changed
+            && let Some(renderer) = self.renderer.as_mut()
+        {
+            renderer.update_gamepad(self.gamepad.state());
+        }
     }
 }
 

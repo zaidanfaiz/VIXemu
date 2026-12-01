@@ -316,6 +316,45 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Full-screen HUD shader for the translucent virtual gamepad and machine
+/// telemetry overlay.
+pub fn hud() -> Result<Modules> {
+    Ok(Modules {
+        vertex: Stage {
+            words: naga_stage(HUD_SOURCE, c"vs_main")?,
+            entry: c"vs_main".to_owned(),
+        },
+        fragment: Stage {
+            words: naga_stage(HUD_SOURCE, c"fs_main")?,
+            entry: c"fs_main".to_owned(),
+        },
+    })
+}
+
+const HUD_SOURCE: &str = r#"
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
+    let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+    var out: VsOut;
+    out.position = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x, p.y);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(tex, samp, in.uv);
+}
+"#;
+
 /// Compiles [`SOURCE`] into the module holding just `entry`.
 fn wgsl_stage(entry: &std::ffi::CStr) -> Result<Vec<u32>> {
     naga_stage(SOURCE, entry)

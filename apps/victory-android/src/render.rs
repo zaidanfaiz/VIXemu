@@ -24,6 +24,7 @@ use ash::khr;
 use ash::vk;
 use victory_gpu::vulkan::{self, Blend, D3d12Blend, Graphics, Layouts, Stage, State, Target};
 
+use crate::gamepad::{self, GamepadState, HUD_H, HUD_W, MachineStats};
 use crate::shader;
 
 /// The API the instance asks for. Vulkan 1.1 is the floor on Android 10 and
@@ -90,6 +91,11 @@ pub struct Renderer {
     /// The textured draw, when this driver took its image and its sampler. A
     /// device that refuses them loses the tiles, never the frame.
     overlay: Option<Overlay>,
+    /// Translucent virtual Xbox gamepad + live machine telemetry HUD.
+    hud: Option<HudOverlay>,
+    features: Features,
+    gamepad_state: GamepadState,
+    hud_last_refresh: Instant,
     /// Synthetic vertex texel buffer fed to the title's vertex stage when it
     /// fetches vertices from a `Buffer` SRV.
     texels: Option<vulkan::Texels>,
@@ -203,6 +209,31 @@ impl Renderer {
                 uniform,
             )
         };
+        let initial_stats = MachineStats {
+            fps: 0.0,
+            frame_ms: 0.0,
+            width: built.extent.width,
+            height: built.extent.height,
+            bindless: features.bindless,
+            timeline: features.timeline_semaphore,
+        };
+        let hud = match unsafe {
+            HudOverlay::new(
+                &device,
+                &memory,
+                built.render_pass,
+                built.format,
+                pipeline_cache,
+                &GamepadState::default(),
+                &initial_stats,
+            )
+        } {
+            Ok(hud) => Some(hud),
+            Err(error) => {
+                tracing::warn!(%error, "virtual gamepad & machine HUD overlay is off");
+                None
+            }
+        };
 
         let (command_pool, commands) = unsafe {
             create_commands(&device, queue_family, built.framebuffers.len())
@@ -254,6 +285,10 @@ impl Renderer {
             memory,
             offscreen,
             overlay,
+            hud,
+            features,
+            gamepad_state: GamepadState::default(),
+            hud_last_refresh: now,
             texels,
             uniform,
             uniform_memory,
@@ -267,6 +302,35 @@ impl Renderer {
     /// The size of the swap chain's images, in pixels.
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
+    }
+
+    /// Updates the virtual/hardware gamepad snapshot rendered on the HUD.
+    pub fn update_gamepad(&mut self, state: GamepadState) {
+        self.gamepad_state = state;
+        self.refresh_hud(true);
+    }
+
+    fn refresh_hud(&mut self, force: bool) {
+        let Some(hud) = self.hud.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        if !force && now.duration_since(self.hud_last_refresh).as_millis() < 250 {
+            return;
+        }
+        let elapsed = now.duration_since(self.started).as_secs_f32().max(0.001);
+        let fps = self.frames as f32 / elapsed;
+        let frame_ms = if fps > 0.01 { 1000.0 / fps } else { 0.0 };
+        let stats = MachineStats {
+            fps,
+            frame_ms,
+            width: self.extent.width,
+            height: self.extent.height,
+            bindless: self.features.bindless,
+            timeline: self.features.timeline_semaphore,
+        };
+        hud.redraw(&self.gamepad_state, &stats);
+        self.hud_last_refresh = now;
     }
 
     /// Rebuilds the swap chain for a new window size. Android does not always
@@ -310,6 +374,7 @@ impl Renderer {
                 vk::CommandBufferResetFlags::empty(),
             )?;
             self.write_uniform();
+            self.refresh_hud(false);
             record(
                 &self.device,
                 self.commands[index],
@@ -322,6 +387,7 @@ impl Renderer {
                 self.descriptor_set,
                 self.overlay.as_ref(),
                 self.offscreen.as_mut(),
+                self.hud.as_mut(),
             )?;
 
             let wait = [self.image_available];
@@ -434,6 +500,9 @@ impl Renderer {
         if let Some(mut overlay) = self.overlay.take() {
             unsafe { overlay.destroy(&self.device) };
         }
+        if let Some(mut hud) = self.hud.take() {
+            unsafe { hud.destroy(&self.device) };
+        }
         let (offscreen, overlay) = unsafe {
             build_extras(
                 &self.device,
@@ -448,6 +517,26 @@ impl Renderer {
         };
         self.offscreen = offscreen;
         self.overlay = overlay;
+        let rebuild_stats = MachineStats {
+            fps: 0.0,
+            frame_ms: 0.0,
+            width: built.extent.width,
+            height: built.extent.height,
+            bindless: self.features.bindless,
+            timeline: self.features.timeline_semaphore,
+        };
+        self.hud = unsafe {
+            HudOverlay::new(
+                &self.device,
+                &self.memory,
+                built.render_pass,
+                built.format,
+                self.pipeline_cache,
+                &self.gamepad_state,
+                &rebuild_stats,
+            )
+            .ok()
+        };
         self.swapchain = built.swapchain;
         self.render_pass = built.render_pass;
         self.extent = built.extent;
@@ -540,6 +629,9 @@ impl Drop for Renderer {
             }
             if let Some(mut overlay) = self.overlay.take() {
                 overlay.destroy(&self.device);
+            }
+            if let Some(mut hud) = self.hud.take() {
+                hud.destroy(&self.device);
             }
             self.layouts.destroy(&self.device);
             self.device.destroy_descriptor_pool(self.descriptor_pool, None);
@@ -1032,9 +1124,15 @@ unsafe fn record(
     descriptor_set: vk::DescriptorSet,
     overlay: Option<&Overlay>,
     offscreen: Option<&mut Offscreen>,
+    mut hud: Option<&mut HudOverlay>,
 ) -> Result<()> {
     let begin = vk::CommandBufferBeginInfo::default();
     unsafe { device.begin_command_buffer(command, &begin)? };
+    // Upload updated virtual gamepad / machine telemetry HUD texture before
+    // opening the main render pass.
+    if let Some(hud) = hud.as_deref_mut() {
+        unsafe { hud.upload_if_dirty(device, command) };
+    }
     // The title's own multi-target pass fills its attachments first, and this
     // frame's fill samples what it wrote.
     if let Some(offscreen) = offscreen {
@@ -1089,6 +1187,18 @@ unsafe fn record(
                 overlay.layouts.pipeline,
                 0,
                 &[overlay.set],
+                &[],
+            );
+            device.cmd_draw(command, 3, 1, 0, 0);
+        }
+        if let Some(hud) = hud.as_deref() {
+            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, hud.pipeline);
+            device.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                hud.layouts.pipeline,
+                0,
+                &[hud.set],
                 &[],
             );
             device.cmd_draw(command, 3, 1, 0, 0);
@@ -1639,6 +1749,292 @@ impl Overlay {
             if let Some(image) = &self.image {
                 image.destroy(device);
             }
+        }
+    }
+}
+
+/// Translucent virtual Xbox gamepad + machine telemetry HUD rendered on top of
+/// each frame from a compact 512x256 RGBA8 staging-backed texture.
+struct HudOverlay {
+    image: vk::Image,
+    image_memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    sampler: vk::Sampler,
+    staging: vk::Buffer,
+    staging_memory: vk::DeviceMemory,
+    staging_mapped: *mut u8,
+    pixels: Vec<u8>,
+    initialized: bool,
+    dirty: bool,
+    layouts: Layouts,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    shaders: Shaders,
+    pipeline: vk::Pipeline,
+}
+
+impl HudOverlay {
+    unsafe fn new(
+        device: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        render_pass: vk::RenderPass,
+        colour_format: vk::Format,
+        cache: Option<vk::PipelineCache>,
+        state: &GamepadState,
+        stats: &MachineStats,
+    ) -> Result<Self> {
+        let byte_len = (HUD_W * HUD_H * 4) as u64;
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(byte_len)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let staging =
+            unsafe { device.create_buffer(&buf_info, None) }.context("creating HUD staging")?;
+        let buf_reqs = unsafe { device.get_buffer_memory_requirements(staging) };
+        let buf_type = memory_type_index(
+            memory,
+            buf_reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )
+        .ok_or_else(|| anyhow!("no host-visible memory for HUD staging"))?;
+        let staging_memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(buf_reqs.size)
+                    .memory_type_index(buf_type),
+                None,
+            )
+        }
+        .context("allocating HUD staging memory")?;
+        unsafe { device.bind_buffer_memory(staging, staging_memory, 0) }
+            .context("binding HUD staging memory")?;
+        let staging_mapped = unsafe {
+            device.map_memory(staging_memory, 0, byte_len, vk::MemoryMapFlags::empty())
+        }
+        .context("mapping HUD staging memory")?
+        .cast::<u8>();
+
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: HUD_W,
+                height: HUD_H,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = unsafe { device.create_image(&img_info, None) }.context("creating HUD image")?;
+        let img_reqs = unsafe { device.get_image_memory_requirements(image) };
+        let img_type = memory_type_index(
+            memory,
+            img_reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )
+        .ok_or_else(|| anyhow!("no device-local memory for HUD image"))?;
+        let image_memory = unsafe {
+            device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(img_reqs.size)
+                    .memory_type_index(img_type),
+                None,
+            )
+        }
+        .context("allocating HUD image memory")?;
+        unsafe { device.bind_image_memory(image, image_memory, 0) }
+            .context("binding HUD image memory")?;
+        let view = unsafe {
+            device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .base_mip_level(0)
+                            .level_count(1)
+                            .base_array_layer(0)
+                            .layer_count(1),
+                    ),
+                None,
+            )
+        }
+        .context("creating HUD image view")?;
+        let sampler = unsafe {
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )
+        }
+        .context("creating HUD sampler")?;
+
+        let modules = shader::hud()?;
+        let reflections = modules.reflections();
+        let borrowed: Vec<&vulkan::reflect::Module> = reflections.iter().collect();
+        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        let layouts = vulkan::descriptor::layouts(device, &borrowed, stages)?;
+        let shaders = unsafe { create_shader_modules(device, &modules) }?;
+        let pool = vulkan::descriptor::pool(device, &layouts)?;
+        let set = unsafe { allocate_set(device, pool, &layouts)? };
+        unsafe { vulkan::descriptor::bind_image(device, set, layouts.set(0), view, sampler)? };
+        let pipe_state = described_state(colour_format, OVER_IT)?;
+        let pipeline = unsafe {
+            create_pipeline(
+                device,
+                render_pass,
+                layouts.pipeline,
+                &shaders,
+                cache,
+                &pipe_state,
+            )
+        }?;
+
+        let mut pixels = vec![0u8; byte_len as usize];
+        gamepad::render_hud_rgba(state, stats, &mut pixels);
+        Ok(Self {
+            image,
+            image_memory,
+            view,
+            sampler,
+            staging,
+            staging_memory,
+            staging_mapped,
+            pixels,
+            initialized: false,
+            dirty: true,
+            layouts,
+            pool,
+            set,
+            shaders,
+            pipeline,
+        })
+    }
+
+    fn redraw(&mut self, state: &GamepadState, stats: &MachineStats) {
+        gamepad::render_hud_rgba(state, stats, &mut self.pixels);
+        self.dirty = true;
+    }
+
+    unsafe fn upload_if_dirty(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+        if !self.dirty {
+            return;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.pixels.as_ptr(),
+                self.staging_mapped,
+                self.pixels.len(),
+            );
+        }
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(0)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(1);
+        let (old_layout, src_stage, src_access) = if self.initialized {
+            (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ,
+            )
+        } else {
+            (
+                vk::ImageLayout::UNDEFINED,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty(),
+            )
+        };
+        let to_dst = [vk::ImageMemoryBarrier::default()
+            .old_layout(old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_access_mask(src_access)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image)
+            .subresource_range(range)];
+        let copy = [vk::BufferImageCopy::default()
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .mip_level(0)
+                    .base_array_layer(0)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: HUD_W,
+                height: HUD_H,
+                depth: 1,
+            })];
+        let to_read = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image)
+            .subresource_range(range)];
+        unsafe {
+            device.cmd_pipeline_barrier(
+                command,
+                src_stage,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_dst,
+            );
+            device.cmd_copy_buffer_to_image(
+                command,
+                self.staging,
+                self.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+            device.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_read,
+            );
+        }
+        self.initialized = true;
+        self.dirty = false;
+    }
+
+    unsafe fn destroy(&mut self, device: &ash::Device) {
+        unsafe {
+            if self.pipeline != vk::Pipeline::null() {
+                device.destroy_pipeline(self.pipeline, None);
+                self.pipeline = vk::Pipeline::null();
+            }
+            self.shaders.destroy(device);
+            self.layouts.destroy(device);
+            device.destroy_descriptor_pool(self.pool, None);
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.image_memory, None);
+            device.unmap_memory(self.staging_memory);
+            device.destroy_buffer(self.staging, None);
+            device.free_memory(self.staging_memory, None);
         }
     }
 }
