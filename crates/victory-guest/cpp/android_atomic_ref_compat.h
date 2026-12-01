@@ -101,3 +101,15 @@ public:
 } // namespace std
 #endif
 #endif
+
+#if defined(__ANDROID__)
+#include <malloc.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static inline void* valloc(size_t size) {
+  return memalign(4096, size);
+}
+static inline ssize_t getdents64(int fd, void* dirp, size_t count) {
+  return syscall(SYS_getdents64, fd, dirp, count);
+}
+#endif
