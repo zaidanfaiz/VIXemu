@@ -143,6 +143,8 @@ impl Host {
                     &boot::runtime_log(),
                 );
                 let init_status = session.current_status();
+                self.gamepad.set_config(launcher_cfg.gamepad);
+                renderer.set_gamepad_config(launcher_cfg.gamepad);
                 renderer.set_guest_status(init_status.clone());
                 tracing::info!(status = %init_status, "guest session initialized");
                 self.guest = Some(session);

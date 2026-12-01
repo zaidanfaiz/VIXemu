@@ -29,6 +29,7 @@ pub struct LauncherCfg {
     pub driver: String,
     pub driver_so: Option<PathBuf>,
     pub multiblock: bool,
+    pub gamepad: crate::gamepad::GamepadConfig,
 }
 
 /// Reads `victory/launcher.cfg` written by `LauncherActivity`.
@@ -36,9 +37,10 @@ pub fn read_launcher_cfg(path: &Path) -> LauncherCfg {
     let mut cfg = LauncherCfg {
         game_dir: None,
         exe: None,
-        driver: "System Adreno Vulkan (Default)".to_owned(),
+        driver: "System Adreno Vulkan".to_owned(),
         driver_so: None,
         multiblock: true,
+        gamepad: crate::gamepad::GamepadConfig::default(),
     };
     let Ok(text) = fs::read_to_string(path) else {
         return cfg;
@@ -54,6 +56,18 @@ pub fn read_launcher_cfg(path: &Path) -> LauncherCfg {
             "driver" if !v.is_empty() => cfg.driver = v.to_owned(),
             "driver_so" if !v.is_empty() => cfg.driver_so = Some(PathBuf::from(v)),
             "multiblock" => cfg.multiblock = !v.eq_ignore_ascii_case("false"),
+            "gamepad_enabled" => cfg.gamepad.enabled = !v.eq_ignore_ascii_case("false"),
+            "hud_enabled" => cfg.gamepad.show_hud = !v.eq_ignore_ascii_case("false"),
+            "gamepad_opacity" => {
+                if let Ok(pct) = v.parse::<f32>() {
+                    cfg.gamepad.opacity = (pct / 100.0).clamp(0.20, 1.0);
+                }
+            }
+            "gamepad_scale" => {
+                if let Ok(pct) = v.parse::<f32>() {
+                    cfg.gamepad.scale = (pct / 100.0).clamp(0.75, 1.30);
+                }
+            }
             _ => {}
         }
     }

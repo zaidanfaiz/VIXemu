@@ -99,6 +99,8 @@ struct VixemuFexHandle {
     uint32_t page_size = 4096;
     bool multiblock = true;
     std::string cache_dir;
+    FEXCore::Core::CPUState::gdt_segment gdt[32]{};
+    FEXCore::Core::CPUState::gdt_segment ldt[32]{};
     std::unique_ptr<VixemuSignalDelegator> signal_delegator;
     std::unique_ptr<VixemuSyscallHandler> syscall_handler;
     fextl::unique_ptr<FEXCore::Context::Context> ctx;
@@ -138,6 +140,23 @@ VixemuFexHandle* vixemu_fex_create(uint32_t page_size, int32_t multiblock, const
     }
     h->ctx->SetSignalDelegator(h->signal_delegator.get());
     h->ctx->SetSyscallHandler(h->syscall_handler.get());
+    // Populate standard x86-64 user-mode GDT descriptors so FEXCore::Frontend::Decoder
+    // reads a valid CS descriptor with L=1 (64-bit mode) instead of dereferencing nullptr.
+    // GDT[6] -> selector 0x33 (Win64 64-bit user code segment)
+    h->gdt[6].L = 1;
+    h->gdt[6].P = 1;
+    h->gdt[6].S = 1;
+    h->gdt[6].DPL = 3;
+    h->gdt[6].Type = 0xB;
+    h->gdt[6].G = 1;
+    // GDT[5] -> selector 0x2B (flat user data segment)
+    h->gdt[5].D = 1;
+    h->gdt[5].P = 1;
+    h->gdt[5].S = 1;
+    h->gdt[5].DPL = 3;
+    h->gdt[5].Type = 0x3;
+    h->gdt[5].G = 1;
+
     if (!h->ctx->InitCore()) {
         delete h;
         return nullptr;
@@ -175,6 +194,15 @@ int32_t vixemu_fex_run_with_hle(
     state.gregs[FEXCore::X86State::REG_R15] = ctx->r15;
     state.gs_cached = ctx->gs_base;
     state.fs_cached = ctx->fs_base;
+    state.segment_arrays[0] = handle->gdt;
+    state.segment_arrays[1] = handle->ldt;
+    state.cs_idx = (6 << 3) | 3; // 0x33 (64-bit CS, L=1)
+    state.ds_idx = (5 << 3) | 3; // 0x2B
+    state.es_idx = (5 << 3) | 3;
+    state.ss_idx = (5 << 3) | 3;
+    state.fs_idx = (5 << 3) | 3;
+    state.gs_idx = (5 << 3) | 3;
+    state.mxcsr = 0x1F80;
 
     auto* thread = handle->ctx->CreateThread(&state);
     if (thread == nullptr) {

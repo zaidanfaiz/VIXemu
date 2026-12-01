@@ -91,6 +91,10 @@ public class LauncherActivity extends Activity {
     private String activeDriverName = "System Adreno Vulkan";
     private String activeDriverPath = "";
     private boolean multiblockEnabled = true;
+    private boolean gamepadEnabled = true;
+    private boolean hudEnabled = true;
+    private int gamepadOpacity = 60; // 35, 60, 85
+    private int gamepadScale = 100;  // 85, 100, 115
 
     private ImageView backdropImage;
     private LinearLayout contentHost;
@@ -666,9 +670,51 @@ public class LauncherActivity extends Activity {
         cpuBox.addView(row);
         left.addView(cpuBox);
 
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.44f);
+        left.addView(sectionHeader("CONTROLS & HUD"));
+        LinearLayout ctrlBox = panelBox();
+
+        // Virtual Gamepad toggle
+        ctrlBox.addView(makeSwitchRow("Virtual Gamepad", gamepadEnabled, checked -> {
+            gamepadEnabled = checked;
+            savePersistedState();
+        }));
+
+        // Performance HUD toggle
+        ctrlBox.addView(makeSwitchRow("Performance HUD", hudEnabled, checked -> {
+            hudEnabled = checked;
+            savePersistedState();
+        }));
+
+        // Opacity selector
+        ctrlBox.addView(makeChoiceRow("Opacity",
+                new String[]{"35%", "60%", "85%"},
+                new int[]{35, 60, 85},
+                gamepadOpacity,
+                val -> {
+                    gamepadOpacity = val;
+                    savePersistedState();
+                    refreshCurrentTab();
+                }));
+
+        // Size selector
+        ctrlBox.addView(makeChoiceRow("Button Size",
+                new String[]{"Compact", "Medium", "Large"},
+                new int[]{85, 100, 115},
+                gamepadScale,
+                val -> {
+                    gamepadScale = val;
+                    savePersistedState();
+                    refreshCurrentTab();
+                }));
+
+        left.addView(ctrlBox);
+
+        ScrollView leftScroll = new ScrollView(this);
+        leftScroll.setVerticalScrollBarEnabled(false);
+        leftScroll.addView(left);
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.46f);
         leftLp.rightMargin = dp(16);
-        cols.addView(left, leftLp);
+        cols.addView(leftScroll, leftLp);
 
         // Right column: Runtime Logs
         LinearLayout right = new LinearLayout(this);
@@ -723,7 +769,7 @@ public class LauncherActivity extends Activity {
         right.addView(logBox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        cols.addView(right, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.56f));
+        cols.addView(right, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.54f));
         host.addView(cols, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
     }
@@ -827,6 +873,10 @@ public class LauncherActivity extends Activity {
         sb.append("driver=").append(activeDriverName).append("\n");
         sb.append("driver_so=").append(activeDriverPath).append("\n");
         sb.append("multiblock=").append(multiblockEnabled ? "true" : "false").append("\n");
+        sb.append("gamepad_enabled=").append(gamepadEnabled ? "true" : "false").append("\n");
+        sb.append("hud_enabled=").append(hudEnabled ? "true" : "false").append("\n");
+        sb.append("gamepad_opacity=").append(gamepadOpacity).append("\n");
+        sb.append("gamepad_scale=").append(gamepadScale).append("\n");
         try (FileOutputStream fos = new FileOutputStream(cfg)) {
             fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
@@ -1049,6 +1099,10 @@ public class LauncherActivity extends Activity {
         activeDriverName = sp.getString("driver_name", "System Adreno Vulkan");
         activeDriverPath = sp.getString("driver_path", "");
         multiblockEnabled = sp.getBoolean("multiblock", true);
+        gamepadEnabled = sp.getBoolean("gamepad_enabled", true);
+        hudEnabled = sp.getBoolean("hud_enabled", true);
+        gamepadOpacity = sp.getInt("gamepad_opacity", 60);
+        gamepadScale = sp.getInt("gamepad_scale", 100);
         Set<String> dirs = sp.getStringSet("game_dirs", new LinkedHashSet<>());
         games.clear();
         for (String p : dirs) {
@@ -1065,6 +1119,10 @@ public class LauncherActivity extends Activity {
                 .putString("driver_name", activeDriverName)
                 .putString("driver_path", activeDriverPath)
                 .putBoolean("multiblock", multiblockEnabled)
+                .putBoolean("gamepad_enabled", gamepadEnabled)
+                .putBoolean("hud_enabled", hudEnabled)
+                .putInt("gamepad_opacity", gamepadOpacity)
+                .putInt("gamepad_scale", gamepadScale)
                 .putStringSet("game_dirs", dirs)
                 .putInt("selected_idx", selectedIndex)
                 .apply();
@@ -1159,6 +1217,65 @@ public class LauncherActivity extends Activity {
     // -------------------------------------------------------------------------
     // UI HELPERS
     // -------------------------------------------------------------------------
+    private interface BoolCallback {
+        void onChange(boolean value);
+    }
+
+    private interface IntCallback {
+        void onChange(int value);
+    }
+
+    private LinearLayout makeSwitchRow(String label, boolean initial, final BoolCallback cb) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(0, dp(4), 0, dp(4));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(COL_WHITE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        r.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch sw = new Switch(this);
+        sw.setChecked(initial);
+        sw.setOnCheckedChangeListener((b, checked) -> cb.onChange(checked));
+        r.addView(sw);
+        return r;
+    }
+
+    private LinearLayout makeChoiceRow(String label, String[] names, final int[] values, int current, final IntCallback cb) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(0, dp(6), 0, dp(4));
+
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(COL_MUTED);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        r.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        for (int i = 0; i < names.length; i++) {
+            final int val = values[i];
+            boolean sel = (val == current);
+            TextView pill = makeButton(
+                    names[i],
+                    sel ? COL_WHITE : COL_GLASS,
+                    sel ? COL_BG : COL_WHITE,
+                    sel ? 0 : COL_BORDER,
+                    11,
+                    10,
+                    5);
+            pill.setOnClickListener(v -> cb.onChange(val));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(6);
+            r.addView(pill, lp);
+        }
+        return r;
+    }
+
     private TextView sectionHeader(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);

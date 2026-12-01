@@ -24,7 +24,7 @@ use ash::khr;
 use ash::vk;
 use victory_gpu::vulkan::{self, Blend, D3d12Blend, Graphics, Layouts, Stage, State, Target};
 
-use crate::gamepad::{self, GamepadState, HUD_H, HUD_W, MachineStats};
+use crate::gamepad::{self, GamepadConfig, GamepadState, HUD_H, HUD_W, MachineStats};
 use crate::shader;
 
 /// The API the instance asks for. Vulkan 1.1 is the floor on Android 10 and
@@ -95,6 +95,7 @@ pub struct Renderer {
     hud: Option<HudOverlay>,
     features: Features,
     gamepad_state: GamepadState,
+    gamepad_cfg: GamepadConfig,
     hud_last_refresh: Instant,
     guest_status: String,
     driver_tag: String,
@@ -244,6 +245,7 @@ impl Renderer {
             timeline: features.timeline_semaphore,
             guest_status: "BOOTING".into(),
             driver_tag: driver_tag.clone(),
+            gamepad_cfg: GamepadConfig::default(),
         };
         let hud = match unsafe {
             HudOverlay::new(
@@ -316,6 +318,7 @@ impl Renderer {
             hud,
             features,
             gamepad_state: GamepadState::default(),
+            gamepad_cfg: GamepadConfig::default(),
             hud_last_refresh: now,
             guest_status: "BOOTING".into(),
             driver_tag,
@@ -335,6 +338,11 @@ impl Renderer {
     }
 
     /// Updates the virtual/hardware gamepad snapshot rendered on the HUD.
+    pub fn set_gamepad_config(&mut self, cfg: GamepadConfig) {
+        self.gamepad_cfg = cfg;
+        self.refresh_hud(true);
+    }
+
     pub fn update_gamepad(&mut self, state: GamepadState) {
         self.gamepad_state = state;
         self.refresh_hud(true);
@@ -360,6 +368,7 @@ impl Renderer {
             timeline: self.features.timeline_semaphore,
             guest_status: self.guest_status.clone(),
             driver_tag: self.driver_tag.clone(),
+            gamepad_cfg: self.gamepad_cfg,
         };
         hud.redraw(&self.gamepad_state, &stats);
         self.hud_last_refresh = now;
@@ -566,6 +575,7 @@ impl Renderer {
             timeline: self.features.timeline_semaphore,
             guest_status: self.guest_status.clone(),
             driver_tag: self.driver_tag.clone(),
+            gamepad_cfg: self.gamepad_cfg,
         };
         self.hud = unsafe {
             HudOverlay::new(
@@ -1680,6 +1690,7 @@ fn described_state(format: vk::Format, blend: D3d12Blend) -> Result<State> {
 /// reflection, and the draw samples the image every frame. A phone that shows
 /// the tiles is a phone whose driver took the image, the sampler and the
 /// transition between two layouts.
+#[allow(dead_code)]
 struct Overlay {
     /// The tiles this host generates, when there is no offscreen pass to sample
     /// instead: a title's own render output always wins over them.
