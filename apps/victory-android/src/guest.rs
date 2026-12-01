@@ -34,6 +34,11 @@ static STR_TRACE: AtomicU32 = AtomicU32::new(200);
 /// Block copies traced after startup: the path that stops the title is built
 /// by a copy, so the copy that introduces the unknown bytes names its source.
 static MEM_TRACE: AtomicU32 = AtomicU32::new(300);
+/// String reads traced late in startup, with the caller's return address and
+/// the bytes just before it: the write that appends the path's tail happens
+/// between two of these calls with no import in between, so it is inline and
+/// only the code at that call site can name its source.
+static RET_TRACE: AtomicU32 = AtomicU32::new(800);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SEEN_WINMAIN: std::sync::OnceLock<Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
 
@@ -382,7 +387,25 @@ fn dispatch_hle_and_spawn_threads(
             && MEM_TRACE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
                 .is_ok();
-        let noted = path_api || str_trace || mem_trace;
+        // Late-startup string reads, with the caller's code: the bogus tail is
+        // written between two of these calls with no import in between.
+        let ret_api = matches!(
+            entry.symbol.as_str(),
+            "strlen"
+                | "wcslen"
+                | "strchr"
+                | "strrchr"
+                | "strncmp"
+                | "_strnicmp"
+                | "strcmp"
+                | "_stricmp"
+        );
+        let ret_trace = ret_api
+            && hle.call_count > 39_300
+            && RET_TRACE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+                .is_ok();
+        let noted = path_api || str_trace || mem_trace || ret_trace;
         if hle.call_count <= 64 || first_unimpl || first_winmain || traced || noted || heartbeat || (is_milestone && hle.call_count <= 200_000) {
             let tag = if is_unimpl {
                 "UNIMPL"
@@ -394,6 +417,8 @@ fn dispatch_hle_and_spawn_threads(
                 "STR"
             } else if mem_trace {
                 "MEM"
+            } else if ret_trace {
+                "RET"
             } else if traced && hle.call_count > 64 {
                 "TRACE"
             } else if first_winmain {
@@ -410,6 +435,24 @@ fn dispatch_hle_and_spawn_threads(
                 let s2 = hle.read_cstr_pub(args.rdx, 64);
                 let hex = hle.hex_bytes_pub(args.rcx, 48);
                 format!(" s1={s1:?} s2={s2:?} n={} s1hex={hex}", args.r8)
+            } else if ret_trace {
+                let mut ra = [0u8; 8];
+                let ret_va = if hle.vm.read_bytes(cpu.rsp, &mut ra).is_ok() {
+                    u64::from_le_bytes(ra)
+                } else {
+                    0
+                };
+                let code = if ret_va > 0xc0 {
+                    hle.hex_window_pub(ret_va - 0xc0, 0xc0, 0)
+                } else {
+                    String::new()
+                };
+                let locals = hle.hex_window_pub(cpu.rsp + 8, 0, 64);
+                format!(
+                    " ret={} code={code} locals={locals} buf={}",
+                    hle.addr_label(ret_va),
+                    hle.hex_bytes_pub(args.rcx, 32)
+                )
             } else if noted {
                 let stack_bytes = if mem_trace && !path_api && !str_trace {
                     32
