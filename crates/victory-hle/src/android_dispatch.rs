@@ -6,6 +6,7 @@
 //! `ResumeThread`), CRT/FS primitives, and Xbox GDK (`XMem` / `XUser`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +46,10 @@ pub struct HleCallArgs {
 pub enum HleOutcome {
     /// Store return value in `RAX` and resume guest execution.
     Return(u64),
+    /// Wait on an event/semaphore outside the HLE mutex, then store `0` or `WAIT_TIMEOUT`.
+    WaitEvent { handle: u64, timeout_ms: u32 },
+    /// Sleep outside the HLE mutex, then store `ret` in `RAX`.
+    SleepMs { ms: u64, ret: u64 },
     /// Terminate the calling guest thread cleanly with `code`.
     ExitThread(u32),
     /// Terminate the guest process cleanly with `exit_code`.
@@ -73,7 +78,7 @@ pub struct HleDispatcher {
     pub vm: VirtualMemory,
     pub mount: VirtualMount,
     pub files: FileTable,
-    pub events: EventTable,
+    pub events: Arc<EventTable>,
     pub d3d12: D3d12DeviceBridge,
     pub image_base: u64,
     pub main_tid: u32,
@@ -111,7 +116,7 @@ impl HleDispatcher {
             vm: VirtualMemory::new(0x1000_0000, vm_budget),
             mount: VirtualMount::new(),
             files: FileTable::new(io_budget),
-            events: EventTable::new(),
+            events: Arc::new(EventTable::new()),
             d3d12: D3d12DeviceBridge::new(gpu_budget)
                 .expect("D3D12.X vtable initialization must succeed"),
             image_base: 0,
@@ -735,6 +740,59 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(0)
             }
+            "wcscpy_s" => {
+                let cap = args.rdx as usize;
+                if args.rcx != 0 && args.r8 != 0 && cap > 0 {
+                    let s = self.vm.read_utf16_z(args.r8, cap.saturating_sub(1)).unwrap_or_default();
+                    let mut bytes = Vec::with_capacity((s.len() + 1) * 2);
+                    for u in s.encode_utf16().take(cap.saturating_sub(1)) {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&0u16.to_le_bytes());
+                    let _ = self.vm.write_bytes(args.rcx, &bytes);
+                }
+                HleOutcome::Return(0)
+            }
+            "wcscat_s" => {
+                let cap = args.rdx as usize;
+                if args.rcx != 0 && args.r8 != 0 && cap > 0 {
+                    let mut dst = self.vm.read_utf16_z(args.rcx, cap).unwrap_or_default();
+                    let src_s = self.vm.read_utf16_z(args.r8, cap).unwrap_or_default();
+                    dst.push_str(&src_s);
+                    let mut bytes = Vec::new();
+                    for u in dst.encode_utf16().take(cap.saturating_sub(1)) {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&0u16.to_le_bytes());
+                    let _ = self.vm.write_bytes(args.rcx, &bytes);
+                }
+                HleOutcome::Return(0)
+            }
+            "strcpy_s" => {
+                let cap = args.rdx as usize;
+                if args.rcx != 0 && args.r8 != 0 && cap > 0 {
+                    let s = self.read_cstr(args.r8, cap.saturating_sub(1));
+                    let mut out = s.into_bytes();
+                    out.truncate(cap.saturating_sub(1));
+                    out.push(0);
+                    let _ = self.vm.write_bytes(args.rcx, &out);
+                }
+                HleOutcome::Return(0)
+            }
+            "strcat_s" => {
+                let cap = args.rdx as usize;
+                if args.rcx != 0 && args.r8 != 0 && cap > 0 {
+                    let mut dst = self.read_cstr(args.rcx, cap);
+                    let src_s = self.read_cstr(args.r8, cap);
+                    dst.push_str(&src_s);
+                    let mut out = dst.into_bytes();
+                    out.truncate(cap.saturating_sub(1));
+                    out.push(0);
+                    let _ = self.vm.write_bytes(args.rcx, &out);
+                }
+                HleOutcome::Return(0)
+            }
+            "GetPackagesByPackageFamily" => HleOutcome::Return(15700), // APPMODEL_ERROR_NO_PACKAGE
             "GetThreadGroupAffinity" => {
                 if args.rdx != 0 {
                     let mut ga = [0u8; 16];
@@ -1093,27 +1151,24 @@ impl HleDispatcher {
             "ResetEvent" => HleOutcome::Return(u64::from(self.events.reset(args.rcx))),
             "WaitForSingleObject" | "WaitForSingleObjectEx" => {
                 let ms = args.rdx as u32;
-                let timeout = if ms == u32::MAX {
-                    Some(Duration::from_millis(50))
-                } else {
-                    Some(Duration::from_millis(u64::from(ms).min(50)))
-                };
-                let code = match self.events.wait(args.rcx, timeout) {
-                    WaitResult::Signaled => 0,
-                    WaitResult::TimedOut => 0x0000_0102,
-                    WaitResult::InvalidHandle => 0,
-                };
-                HleOutcome::Return(code)
+                match self.events.wait(args.rcx, Some(Duration::ZERO)) {
+                    WaitResult::Signaled | WaitResult::InvalidHandle => HleOutcome::Return(0),
+                    WaitResult::TimedOut => {
+                        if ms == 0 {
+                            HleOutcome::Return(0x0000_0102)
+                        } else {
+                            HleOutcome::WaitEvent {
+                                handle: args.rcx,
+                                timeout_ms: ms.min(50),
+                            }
+                        }
+                    }
+                }
             }
             "WaitForMultipleObjects" | "WaitForMultipleObjectsEx" => {
                 let count = (args.rcx as usize).min(64);
                 let handles_ptr = args.rdx;
                 let ms = args.r9 as u32;
-                let timeout = if ms == u32::MAX {
-                    Some(Duration::from_millis(50))
-                } else {
-                    Some(Duration::from_millis(u64::from(ms).min(50)))
-                };
                 if count == 0 || handles_ptr == 0 {
                     return HleOutcome::Return(0);
                 }
@@ -1127,12 +1182,14 @@ impl HleDispatcher {
                         }
                     }
                 }
+                if ms == 0 {
+                    return HleOutcome::Return(0x0000_0102);
+                }
                 if let Ok(h0) = self.vm.read_u64(handles_ptr) {
-                    let code = match self.events.wait(h0, timeout) {
-                        WaitResult::Signaled | WaitResult::InvalidHandle => 0,
-                        WaitResult::TimedOut => 0x0000_0102,
+                    return HleOutcome::WaitEvent {
+                        handle: h0,
+                        timeout_ms: ms.min(50),
                     };
-                    return HleOutcome::Return(code);
                 }
                 HleOutcome::Return(0)
             }
@@ -1165,9 +1222,10 @@ impl HleDispatcher {
             "SleepConditionVariableSRW" | "SleepConditionVariableCS" => {
                 let ms = (args.r8 as u64).min(10);
                 if ms > 0 {
-                    std::thread::sleep(Duration::from_millis(ms));
+                    HleOutcome::SleepMs { ms, ret: 1 }
+                } else {
+                    HleOutcome::Return(1)
                 }
-                HleOutcome::Return(1)
             }
             "InitOnceBeginInitialize" => {
                 let already_init = args.rcx != 0 && self.vm.read_u64(args.rcx).unwrap_or(0) != 0;
@@ -1185,9 +1243,10 @@ impl HleDispatcher {
             "Sleep" | "SleepEx" => {
                 let ms = (args.rcx as u64).min(50);
                 if ms > 0 {
-                    std::thread::sleep(Duration::from_millis(ms));
+                    HleOutcome::SleepMs { ms, ret: 0 }
+                } else {
+                    HleOutcome::Return(0)
                 }
-                HleOutcome::Return(0)
             }
             "SwitchToThread" => {
                 std::thread::yield_now();

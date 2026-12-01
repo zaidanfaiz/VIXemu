@@ -16,6 +16,7 @@ use victory_guest::{
     has_native_fexcore, load_image_bytes, map_image,
 };
 use victory_hle::android_dispatch::{HleCallArgs, HleDispatcher, HleOutcome, PendingThread};
+use victory_hle::android_sync::WaitResult;
 use victory_hle::android_io::IoBudget;
 use victory_hle::android_mem::VmBudget;
 use victory_pe::ImageInfo;
@@ -233,7 +234,7 @@ fn dispatch_hle_and_spawn_threads(
         rsp: cpu.rsp,
     };
 
-    let (res, spawned, call_count, active_threads) = {
+    let (res, spawned, call_count, active_threads, events_arc) = {
         let Ok(mut hle) = hle_arc.lock() else {
             return HleStep::Exit(1);
         };
@@ -261,8 +262,20 @@ fn dispatch_hle_and_spawn_threads(
                 .lock()
                 .map(|mut s| s.insert(import_id))
                 .unwrap_or(false);
-        if hle.call_count <= 64 || first_unimpl {
-            let tag = if is_unimpl { "UNIMPL" } else { "HLE" };
+        let is_milestone = matches!(
+            entry.symbol.as_str(),
+            "CreateFileW"
+                | "CreateFileA"
+                | "CreateFile2"
+                | "D3D12CreateDevice"
+                | "D3D12CreateDeviceX"
+                | "D3D12ConfigureVirtualMemoryX"
+                | "XGameRuntimeInitialize"
+                | "XTaskQueueCreate"
+                | "XUserAddAsync"
+        );
+        if hle.call_count <= 64 || first_unimpl || (is_milestone && hle.call_count <= 200_000) {
+            let tag = if is_unimpl { "UNIMPL" } else if is_milestone && hle.call_count > 64 { "MILESTONE" } else { "HLE" };
             append_log(
                 log_path,
                 &format!(
@@ -275,7 +288,7 @@ fn dispatch_hle_and_spawn_threads(
         while let Some(pt) = hle.pending_threads.pop_front() {
             newly_queued.push(pt);
         }
-        (res, newly_queued, hle.call_count, hle.active_threads)
+        (res, newly_queued, hle.call_count, hle.active_threads, Arc::clone(&hle.events))
     };
 
     if call_count <= 32 || (call_count <= 1024 && call_count % 32 == 0) || call_count % 512 == 0 {
@@ -299,6 +312,19 @@ fn dispatch_hle_and_spawn_threads(
     match res {
         HleOutcome::Return(val) => {
             cpu.rax = val;
+            HleStep::Continue
+        }
+        HleOutcome::WaitEvent { handle, timeout_ms } => {
+            let code = match events_arc.wait(handle, Some(Duration::from_millis(u64::from(timeout_ms)))) {
+                WaitResult::Signaled | WaitResult::InvalidHandle => 0,
+                WaitResult::TimedOut => 0x0000_0102,
+            };
+            cpu.rax = code;
+            HleStep::Continue
+        }
+        HleOutcome::SleepMs { ms, ret } => {
+            thread::sleep(Duration::from_millis(ms));
+            cpu.rax = ret;
             HleStep::Continue
         }
         HleOutcome::ExitThread(code) | HleOutcome::ExitProcess(code) => HleStep::Exit(code),
