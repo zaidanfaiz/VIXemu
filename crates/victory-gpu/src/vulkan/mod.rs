@@ -34,6 +34,7 @@
 pub mod barrier;
 pub mod command;
 pub mod descriptor;
+pub mod executor;
 pub mod image;
 pub mod memory;
 pub mod pipeline;
@@ -43,6 +44,7 @@ pub mod sync;
 pub use barrier::{D3d12State, Mapping, Tracker};
 pub use command::{CommandList, ListState, Pool};
 pub use descriptor::{Heap, Layouts};
+pub use executor::{BufferId, Executor, FenceId, HeapId};
 pub use memory::{Budget, GpuBuffer, PAGE_SIZE, RingAllocator, RingSlice};
 pub use sync::{TimelineFence, TimelineSignal, TimelineWait, submit_batch};
 pub use image::{Copy, Image, Texels};

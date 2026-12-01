@@ -28,7 +28,7 @@ use crate::shader;
 
 /// The API the instance asks for. Vulkan 1.1 is the floor on Android 10 and
 /// up; everything above it stays optional.
-const API: u32 = vk::API_VERSION_1_1;
+const API: u32 = vk::API_VERSION_1_2;
 
 /// The formats we would rather present in, best first. sRGB first because the
 /// console's target is linear-light and the driver's conversion is free in the
@@ -736,19 +736,48 @@ unsafe fn create_device(
     // says it supports it. It is optional in 1.1 and Adreno does support it,
     // so ask and enable rather than assume; a device without it falls back to
     // the WGSL transcription.
-    let mut query = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
-    let mut queried = vk::PhysicalDeviceFeatures2::default().push_next(&mut query);
+    let mut query_draw = vk::PhysicalDeviceShaderDrawParametersFeatures::default();
+    let mut query_timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+    let mut query_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+    let mut queried = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut query_draw)
+        .push_next(&mut query_timeline)
+        .push_next(&mut query_indexing);
     unsafe { instance.get_physical_device_features2(physical, &mut queried) };
+    let bindless = query_indexing.descriptor_binding_partially_bound == vk::TRUE
+        && query_indexing.descriptor_binding_sampled_image_update_after_bind == vk::TRUE
+        && query_indexing.descriptor_binding_uniform_buffer_update_after_bind == vk::TRUE
+        && query_indexing.descriptor_binding_storage_buffer_update_after_bind == vk::TRUE
+        && query_indexing.runtime_descriptor_array == vk::TRUE;
     let features = Features {
-        draw_parameters: query.shader_draw_parameters == vk::TRUE,
+        draw_parameters: query_draw.shader_draw_parameters == vk::TRUE,
+        timeline_semaphore: query_timeline.timeline_semaphore == vk::TRUE,
+        bindless,
     };
+    tracing::info!(
+        draw_parameters = features.draw_parameters,
+        timeline_semaphore = features.timeline_semaphore,
+        bindless = features.bindless,
+        "Vulkan device features"
+    );
     if !features.draw_parameters {
         tracing::warn!("the device has no shader draw parameters: DXIL cannot be translated");
     }
 
-    let mut enable = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
+    let mut enable_draw = vk::PhysicalDeviceShaderDrawParametersFeatures::default()
         .shader_draw_parameters(features.draw_parameters);
-    let mut enabled = vk::PhysicalDeviceFeatures2::default().push_next(&mut enable);
+    let mut enable_timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default()
+        .timeline_semaphore(features.timeline_semaphore);
+    let mut enable_indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+        .descriptor_binding_partially_bound(features.bindless)
+        .descriptor_binding_sampled_image_update_after_bind(features.bindless)
+        .descriptor_binding_uniform_buffer_update_after_bind(features.bindless)
+        .descriptor_binding_storage_buffer_update_after_bind(features.bindless)
+        .runtime_descriptor_array(features.bindless);
+    let mut enabled = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut enable_draw)
+        .push_next(&mut enable_timeline)
+        .push_next(&mut enable_indexing);
     let priorities = [1.0f32];
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
@@ -769,6 +798,10 @@ unsafe fn create_device(
 struct Features {
     /// `shaderDrawParameters`: what `dxil-spirv`'s vertex prologue needs.
     draw_parameters: bool,
+    /// Vulkan 1.2 `timelineSemaphore`: backs D3D12.X 64-bit `ID3D12Fence`.
+    timeline_semaphore: bool,
+    /// `VK_EXT_descriptor_indexing` / Vulkan 1.2 `UPDATE_AFTER_BIND` heaps.
+    bindless: bool,
 }
 
 /// Creates the render pass, the swap chain, its views and its framebuffers.
