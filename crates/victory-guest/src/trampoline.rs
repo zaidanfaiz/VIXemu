@@ -38,17 +38,19 @@ pub struct TrampolineEntry {
 }
 
 /// Encodes a 16-byte x86-64 HLE trap stub:
-/// `mov r11d, <id>; syscall; ret; nop*7`.
+/// `mov r10, rcx; mov eax, <id>; syscall; ret; nop*5`.
 ///
-/// `r11` is volatile in the Win64 ABI and never carries function arguments,
-/// leaving `rcx`, `rdx`, `r8`, `r9`, `xmm0..3`, and `[rsp+0x28..]` untouched.
+/// x86-64 `syscall` overwrites `rcx` (with return RIP) and `r11` (with RFLAGS),
+/// so we preserve Win64 Arg 1 (`rcx`) in volatile `r10` and pass the import ID
+/// in `eax` (which HLE overwrites with the return value before `ret`).
 pub fn encode_stub(id: u32) -> [u8; 16] {
     let b = id.to_le_bytes();
     [
-        0x41, 0xBB, b[0], b[1], b[2], b[3], // mov r11d, id
+        0x49, 0x89, 0xCA, // mov r10, rcx
+        0xB8, b[0], b[1], b[2], b[3], // mov eax, id
         0x0F, 0x05, // syscall
         0xC3, // ret
-        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90,
     ]
 }
 

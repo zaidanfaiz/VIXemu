@@ -57,7 +57,10 @@ public:
             return;
         }
         copy_state_to_ctx(Frame->State, g_active_ctx);
-        const uint32_t import_id = static_cast<uint32_t>(Frame->State.gregs[FEXCore::X86State::REG_R11]);
+        // x86-64 `syscall` clobbers rcx (return RIP) and r11 (RFLAGS); the stub
+        // saves Win64 Arg 1 (`rcx`) in `r10` and passes the import ID in `eax`.
+        g_active_ctx->rcx = Frame->State.gregs[FEXCore::X86State::REG_R10];
+        const uint32_t import_id = static_cast<uint32_t>(Frame->State.gregs[FEXCore::X86State::REG_RAX]);
 
         int32_t action = VIXEMU_EXIT_THREAD_EXIT;
         if (g_active_cb != nullptr) {
