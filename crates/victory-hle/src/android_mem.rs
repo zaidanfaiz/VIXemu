@@ -136,9 +136,9 @@ impl VmBudget {
     /// Strict mobile ceiling for a 16 GB shared-memory Android phone.
     pub const fn phone() -> Self {
         Self {
-            max_reserve_bytes: 16 * 1024 * 1024 * 1024,
-            max_commit_bytes: 4 * 1024 * 1024 * 1024,
-            max_regions: 4096,
+            max_reserve_bytes: 64 * 1024 * 1024 * 1024,
+            max_commit_bytes: 6 * 1024 * 1024 * 1024,
+            max_regions: 8192,
         }
     }
 }

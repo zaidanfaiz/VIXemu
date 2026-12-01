@@ -548,7 +548,7 @@ impl HleDispatcher {
             }
 
             // --- Virtual memory, heap & XMem ---
-            "VirtualAlloc" => {
+            "VirtualAlloc" | "XMemVirtualAlloc" => {
                 let preferred = if args.rcx == 0 { None } else { Some(args.rcx) };
                 let size = args.rdx.max(PAGE_SIZE);
                 let alloc_type = args.r8 as u32;
@@ -566,7 +566,7 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(base)
             }
-            "VirtualFree" => {
+            "VirtualFree" | "XMemVirtualFree" => {
                 let base = args.rcx;
                 let free_type = args.r8 as u32;
                 let ok = if free_type & MEM_RELEASE != 0 {
@@ -878,6 +878,7 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(0)
             }
+            "D3D12ConfigureVirtualMemoryX" => HleOutcome::Return(0),
             "D3D12CreateDevice" | "D3D12CreateDeviceX" => {
                 let _ = self.d3d12.create_command_queue(0);
                 if args.r9 != 0 {
