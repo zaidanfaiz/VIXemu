@@ -15,7 +15,7 @@ use victory_gpu::vulkan::Budget;
 use crate::android_d3d12::D3d12DeviceBridge;
 use crate::android_io::{FileTable, IoBudget, VirtualMount};
 use crate::android_mem::{PAGE_SIZE, Protect, VirtualMemory, VmBudget};
-use crate::android_sync::{EventTable, WaitResult};
+use crate::android_sync::{CriticalSectionTable, EventTable, WaitResult};
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
@@ -49,6 +49,8 @@ pub enum HleOutcome {
     WaitEvent { handle: u64, timeout_ms: u32 },
     /// Sleep outside the HLE mutex, then store `ret` in `RAX`.
     SleepMs { ms: u64, ret: u64 },
+    /// Acquire a guest `CRITICAL_SECTION` / `SRWLOCK` outside the HLE mutex.
+    EnterLock { addr: u64 },
     /// Terminate the calling guest thread cleanly with `code`.
     ExitThread(u32),
     /// Terminate the guest process cleanly with `exit_code`.
@@ -78,6 +80,7 @@ pub struct HleDispatcher {
     pub mount: VirtualMount,
     pub files: FileTable,
     pub events: Arc<EventTable>,
+    pub cs_locks: Arc<CriticalSectionTable>,
     pub d3d12: D3d12DeviceBridge,
     pub image_base: u64,
     pub main_tid: u32,
@@ -116,6 +119,7 @@ impl HleDispatcher {
             mount: VirtualMount::new(),
             files: FileTable::new(io_budget),
             events: Arc::new(EventTable::new()),
+            cs_locks: Arc::new(CriticalSectionTable::new()),
             d3d12: D3d12DeviceBridge::new(gpu_budget)
                 .expect("D3D12.X vtable initialization must succeed"),
             image_base: 0,
@@ -1507,25 +1511,48 @@ impl HleDispatcher {
             }
             "InitializeCriticalSection"
             | "InitializeCriticalSectionAndSpinCount"
-            | "InitializeCriticalSectionEx"
-            | "TryEnterCriticalSection" => HleOutcome::Return(1),
-            "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => {
+            | "InitializeCriticalSectionEx" => HleOutcome::Return(1),
+            "TryEnterCriticalSection" => {
+                HleOutcome::Return(u64::from(self.cs_locks.try_enter(args.rcx)))
+            }
+            "EnterCriticalSection" => {
+                if self.cs_locks.try_enter(args.rcx) {
+                    HleOutcome::Return(0)
+                } else {
+                    HleOutcome::EnterLock { addr: args.rcx }
+                }
+            }
+            "LeaveCriticalSection" => {
+                self.cs_locks.leave(args.rcx);
+                HleOutcome::Return(0)
+            }
+            "DeleteCriticalSection" => {
+                self.cs_locks.delete(args.rcx);
                 HleOutcome::Return(0)
             }
             "InitializeSRWLock" => {
                 self.srw_locks.remove(&args.rcx);
+                self.cs_locks.delete(args.rcx);
                 HleOutcome::Return(0)
             }
             "AcquireSRWLockExclusive" | "AcquireSRWLockShared" => {
                 self.srw_locks.insert(args.rcx);
-                HleOutcome::Return(0)
+                if self.cs_locks.try_enter(args.rcx) {
+                    HleOutcome::Return(0)
+                } else {
+                    HleOutcome::EnterLock { addr: args.rcx }
+                }
             }
             "TryAcquireSRWLockExclusive" | "TryAcquireSRWLockShared" => {
-                self.srw_locks.insert(args.rcx);
-                HleOutcome::Return(1)
+                let ok = self.cs_locks.try_enter(args.rcx);
+                if ok {
+                    self.srw_locks.insert(args.rcx);
+                }
+                HleOutcome::Return(u64::from(ok))
             }
             "ReleaseSRWLockExclusive" | "ReleaseSRWLockShared" => {
                 self.srw_locks.remove(&args.rcx);
+                self.cs_locks.leave(args.rcx);
                 HleOutcome::Return(0)
             }
             "InitializeConditionVariable" | "WakeConditionVariable" | "WakeAllConditionVariable" => {

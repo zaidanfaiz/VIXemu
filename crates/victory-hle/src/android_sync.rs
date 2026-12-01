@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 /// Outcome of waiting on a guest synchronization object.
@@ -263,6 +264,112 @@ impl EventTable {
     pub fn close(&self, handle: u64) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.events.remove(&handle).is_some()
+    }
+}
+
+
+/// Recursive mutex backing guest Win32 `CRITICAL_SECTION` and `SRWLOCK` addresses.
+#[derive(Default)]
+struct RecursiveLock {
+    state: Mutex<(Option<ThreadId>, u32)>,
+    cv: Condvar,
+}
+
+impl RecursiveLock {
+    fn enter(&self) {
+        let me = std::thread::current().id();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(owner) = guard.0 {
+            if owner == me {
+                guard.1 = guard.1.saturating_add(1);
+                return;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.0 = Some(me);
+        guard.1 = 1;
+    }
+
+    fn try_enter(&self) -> bool {
+        let me = std::thread::current().id();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.0 {
+            None => {
+                guard.0 = Some(me);
+                guard.1 = 1;
+                true
+            }
+            Some(owner) if owner == me => {
+                guard.1 = guard.1.saturating_add(1);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn leave(&self) {
+        let me = std::thread::current().id();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == Some(me) {
+            if guard.1 <= 1 {
+                guard.0 = None;
+                guard.1 = 0;
+                self.cv.notify_one();
+            } else {
+                guard.1 -= 1;
+            }
+        }
+    }
+}
+
+/// Thread-safe table of guest Win32 critical sections & SRW locks keyed by guest VA.
+#[derive(Default)]
+pub struct CriticalSectionTable {
+    locks: Mutex<HashMap<u64, Arc<RecursiveLock>>>,
+}
+
+impl CriticalSectionTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_create(&self, addr: u64) -> Arc<RecursiveLock> {
+        let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(guard.entry(addr).or_insert_with(|| Arc::new(RecursiveLock::default())))
+    }
+
+    pub fn enter(&self, addr: u64) {
+        if addr == 0 {
+            return;
+        }
+        let lock = self.get_or_create(addr);
+        lock.enter();
+    }
+
+    pub fn try_enter(&self, addr: u64) -> bool {
+        if addr == 0 {
+            return true;
+        }
+        let lock = self.get_or_create(addr);
+        lock.try_enter()
+    }
+
+    pub fn leave(&self, addr: u64) {
+        if addr == 0 {
+            return;
+        }
+        let lock = {
+            let guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&addr).cloned()
+        };
+        if let Some(l) = lock {
+            l.leave();
+        }
+    }
+
+    pub fn delete(&self, addr: u64) {
+        let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&addr);
     }
 }
 

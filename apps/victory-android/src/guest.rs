@@ -242,7 +242,7 @@ fn dispatch_hle_and_spawn_threads(
         rsp: cpu.rsp,
     };
 
-    let (res, spawned, call_count, active_threads, events_arc) = {
+    let (res, spawned, call_count, active_threads, events_arc, cs_arc) = {
         let Ok(mut hle) = hle_arc.lock() else {
             return HleStep::Exit(1);
         };
@@ -366,7 +366,7 @@ fn dispatch_hle_and_spawn_threads(
         while let Some(pt) = hle.pending_threads.pop_front() {
             newly_queued.push(pt);
         }
-        (res, newly_queued, hle.call_count, hle.active_threads, Arc::clone(&hle.events))
+        (res, newly_queued, hle.call_count, hle.active_threads, Arc::clone(&hle.events), Arc::clone(&hle.cs_locks))
     };
 
     if call_count <= 32 || (call_count <= 1024 && call_count % 32 == 0) || call_count % 512 == 0 {
@@ -404,6 +404,11 @@ fn dispatch_hle_and_spawn_threads(
         HleOutcome::SleepMs { ms, ret } => {
             thread::sleep(Duration::from_millis(ms));
             cpu.rax = ret;
+            HleStep::Continue
+        }
+        HleOutcome::EnterLock { addr } => {
+            cs_arc.enter(addr);
+            cpu.rax = 0;
             HleStep::Continue
         }
         HleOutcome::ExitThread(code) | HleOutcome::ExitProcess(code) => HleStep::Exit(code),
