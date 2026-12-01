@@ -18,4 +18,5 @@ rustflags = [
   # r28; on r27 it has to be said out loud.
   "-C", "link-arg=-Wl,-z,max-page-size=16384",
   "-C", "link-arg=-Wl,-z,common-page-size=16384",
+  "-C", "link-arg=-Wl,--exclude-libs,ALL",
 ]

@@ -233,3 +233,51 @@ extern "C" void __clear_cache(void* start, void* end) {
     __asm__ __volatile__("isb" : : : "memory");
 }
 #endif
+
+#if defined(__ANDROID__)
+#include <csignal>
+#include <cstdio>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
+    uint64_t pc = 0;
+#if defined(__aarch64__)
+    if (uctx != nullptr) {
+        pc = static_cast<uint64_t>(reinterpret_cast<ucontext_t*>(uctx)->uc_mcontext.pc);
+    }
+#endif
+    uint64_t addr = info ? reinterpret_cast<uint64_t>(info->si_addr) : 0;
+    Dl_info dli{};
+    const char* sym = (pc && dladdr(reinterpret_cast<void*>(pc), &dli) && dli.dli_sname) ? dli.dli_sname : "unknown";
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf),
+        "[NATIVE CRASH] sig=%d pc=0x%llx addr=0x%llx sym=%s\n",
+        sig,
+        static_cast<unsigned long long>(pc),
+        static_cast<unsigned long long>(addr),
+        sym);
+    if (n > 0) {
+        int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            (void)write(fd, buf, static_cast<size_t>(n));
+            close(fd);
+        }
+    }
+}
+
+__attribute__((constructor(101)))
+static void vixemu_install_crash_logger() {
+    struct sigaction sa{};
+    sa.sa_sigaction = vixemu_crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+}
+#endif
