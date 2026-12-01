@@ -206,14 +206,18 @@ fn dispatch_hle_and_spawn_threads(
     import_id: u32,
     cpu: &mut CpuContext,
     hle_arc: &Arc<Mutex<HleDispatcher>>,
-    tramps: &Arc<TrampolineTable>,
+    tramps: &Arc<Mutex<TrampolineTable>>,
     threads: &Arc<Mutex<ThreadPool>>,
     jit: &Arc<dyn JitBackend>,
     log_path: &Arc<PathBuf>,
     status: &Arc<Mutex<String>>,
     seen_unimpl: &Arc<Mutex<HashSet<u32>>>,
 ) -> HleStep {
-    let Some(entry) = tramps.lookup_by_id(import_id) else {
+    let Some(entry) = tramps
+        .lock()
+        .ok()
+        .and_then(|t| t.lookup_by_id(import_id).cloned())
+    else {
         append_log(
             log_path,
             &format!("FAULT: unknown trampoline id={import_id} rip={:#x}", cpu.rip),
@@ -234,7 +238,23 @@ fn dispatch_hle_and_spawn_threads(
             return HleStep::Exit(1);
         };
         let prev_unimpl = hle.unimplemented_calls;
-        let res = hle.dispatch(&entry.dll, &entry.symbol, args);
+        let res = if entry.symbol == "GetProcAddress" && args.rdx > 0xFFFF {
+            hle.call_count += 1;
+            let dll = hle.module_name(args.rcx).to_owned();
+            let sym = hle.read_cstr_pub(args.rdx, 128);
+            let va = tramps
+                .lock()
+                .ok()
+                .and_then(|mut t| t.get_or_insert(&dll, &sym, &mut hle.vm))
+                .unwrap_or(0);
+            append_log(
+                log_path,
+                &format!("[GPA] #{} GetProcAddress({}, {}) -> {:#x}", hle.call_count, dll, sym, va),
+            );
+            HleOutcome::Return(va)
+        } else {
+            hle.dispatch(&entry.dll, &entry.symbol, args)
+        };
         let is_unimpl = hle.unimplemented_calls > prev_unimpl;
         let first_unimpl = is_unimpl
             && seen_unimpl
@@ -290,7 +310,7 @@ fn spawn_guest_worker_thread(
     label: String,
     pt: PendingThread,
     hle_arc: Arc<Mutex<HleDispatcher>>,
-    tramps: Arc<TrampolineTable>,
+    tramps: Arc<Mutex<TrampolineTable>>,
     threads: Arc<Mutex<ThreadPool>>,
     jit: Arc<dyn JitBackend>,
     log_path: Arc<PathBuf>,
@@ -437,7 +457,7 @@ fn run_guest_main(
     };
     let jit: Arc<dyn JitBackend> = Arc::from(jit_box);
     let hle_arc = Arc::new(Mutex::new(hle));
-    let tramps_arc = Arc::new(tramps);
+    let tramps_arc = Arc::new(Mutex::new(tramps));
     let threads_arc = Arc::new(Mutex::new(threads));
     let log_arc = Arc::new(log_path.to_path_buf());
     let seen_unimpl = Arc::new(Mutex::new(HashSet::new()));

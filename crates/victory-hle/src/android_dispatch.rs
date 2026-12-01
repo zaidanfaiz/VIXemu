@@ -193,6 +193,17 @@ impl HleDispatcher {
         let _ = self.vm.write_bytes(dst_va + 44, &utf16);
     }
 
+    pub fn module_name(&self, handle: u64) -> &str {
+        self.modules
+            .get(&handle)
+            .map(String::as_str)
+            .unwrap_or("kernel32.dll")
+    }
+
+    pub fn read_cstr_pub(&self, va: u64, max_len: usize) -> String {
+        self.read_cstr(va, max_len)
+    }
+
     fn ensure_crt_globals(&mut self) -> u64 {
         if self.crt_globals_va != 0 {
             return self.crt_globals_va;
@@ -306,7 +317,27 @@ impl HleDispatcher {
             "GetCurrentProcessId" => HleOutcome::Return(0x1000),
             "GetCurrentThread" => HleOutcome::Return(u64::MAX - 1),
             "GetCurrentThreadId" => HleOutcome::Return(u64::from(self.main_tid)),
-            "GetModuleHandleA" | "GetModuleHandleW" => HleOutcome::Return(self.image_base),
+            "GetModuleHandleA" | "GetModuleHandleW" => {
+                if args.rcx == 0 {
+                    return HleOutcome::Return(self.image_base);
+                }
+                let name = if symbol.ends_with('W') {
+                    self.vm.read_utf16_z(args.rcx, 260).unwrap_or_default()
+                } else {
+                    self.read_cstr(args.rcx, 260)
+                };
+                if let Some((&h, _)) = self
+                    .modules
+                    .iter()
+                    .find(|(_, v)| v.eq_ignore_ascii_case(&name))
+                {
+                    return HleOutcome::Return(h);
+                }
+                let handle = self.next_module_handle;
+                self.next_module_handle += 0x10000;
+                self.modules.insert(handle, name);
+                HleOutcome::Return(handle)
+            }
             "LoadLibraryA" | "LoadLibraryW" | "LoadLibraryExA" | "LoadLibraryExW" => {
                 let name = if symbol.ends_with('W') {
                     self.vm.read_utf16_z(args.rcx, 260).unwrap_or_default()
@@ -416,7 +447,15 @@ impl HleDispatcher {
             | "_controlfp_s"
             | "__setusermatherr"
             | "_lock_locales"
-            | "_unlock_locales" => HleOutcome::Return(0),
+            | "_unlock_locales"
+            | "_configthreadlocale" => HleOutcome::Return(0),
+            "InitializeSListHead" => {
+                if args.rcx != 0 {
+                    let _ = self.vm.write_u64(args.rcx, 0);
+                    let _ = self.vm.write_u64(args.rcx + 8, 0);
+                }
+                HleOutcome::Return(0)
+            }
             "__p__commode" => HleOutcome::Return(self.ensure_crt_globals()),
             "__p__fmode" => HleOutcome::Return(self.ensure_crt_globals() + 0x008),
             "__p___argc" => HleOutcome::Return(self.ensure_crt_globals() + 0x010),

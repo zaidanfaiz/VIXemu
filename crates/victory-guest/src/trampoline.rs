@@ -81,13 +81,14 @@ impl TrampolineTable {
             bail!("trampoline table needs at least one 4 KiB page");
         }
         let stub_bytes = pages
-            .checked_mul(PAGE_SIZE)
+            .checked_add(1)
+            .and_then(|p| p.checked_mul(PAGE_SIZE))
             .ok_or_else(|| anyhow::anyhow!("trampoline table size overflow"))?;
         let total_size = stub_bytes
             .checked_add(PAGE_SIZE)
             .ok_or_else(|| anyhow::anyhow!("trampoline table size overflow"))?;
-        let base = vm.reserve(None, total_size, Protect::ReadWrite)?;
-        vm.commit(base, total_size, Protect::ReadWrite)?;
+        let base = vm.reserve(None, total_size, Protect::ExecuteReadWrite)?;
+        vm.commit(base, total_size, Protect::ExecuteReadWrite)?;
         let capacity = (stub_bytes / STUB_STRIDE) as usize;
         Ok(Self {
             page_base: base,
@@ -199,7 +200,7 @@ impl TrampolineTable {
             };
             vm.write_bytes(entry.stub_va, &code)?;
         }
-        let _ = vm.protect(self.page_base, Protect::ExecuteRead)?;
+        let _ = vm.protect(self.page_base, Protect::ExecuteReadWrite)?;
         Ok(())
     }
 
@@ -215,5 +216,21 @@ impl TrampolineTable {
     pub fn lookup_va(&self, dll: &str, symbol: &str) -> Option<u64> {
         let key = (dll.to_ascii_lowercase(), symbol.to_owned());
         self.by_name.get(&key).copied()
+    }
+
+    /// Resolves an existing trampoline by `(dll, symbol)` or symbol name, or
+    /// dynamically emits a new 16-byte x86-64 HLE stub for `GetProcAddress`.
+    pub fn get_or_insert(&mut self, dll: &str, symbol: &str, vm: &mut VirtualMemory) -> Option<u64> {
+        if let Some(va) = self.lookup_va(dll, symbol) {
+            return Some(va);
+        }
+        if let Some(existing) = self.entries.iter().find(|e| e.symbol == symbol) {
+            return Some(existing.stub_va);
+        }
+        let va = self.register(dll, symbol, true).ok()?;
+        let id = self.entries.len() as u32 - 1;
+        let code = encode_stub(id);
+        vm.write_bytes(va, &code).ok()?;
+        Some(va)
     }
 }
