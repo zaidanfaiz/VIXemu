@@ -288,6 +288,27 @@ impl HleDispatcher {
         out
     }
 
+    /// Records a block copy: the source bytes it read and what the destination
+    /// held first. The path that stops the title is built by a copy from a
+    /// stack slot, so the copy that introduces the 13 unknown bytes names its
+    /// own source.
+    fn note_copy(&mut self, api: &str, dst: u64, src: u64, n: u64) {
+        // Bulk transfers say nothing about a path; only small copies can carry
+        // the string that becomes one, and they are rare enough to log.
+        if n > 0x200 {
+            return;
+        }
+        let src_win = self.hex_window(src, 16, 112);
+        let dst_win = if dst != 0 {
+            self.hex_window(dst, 16, 48)
+        } else {
+            String::from("<null>")
+        };
+        self.path_note = format!(
+            "api={api} dst={dst:#x} src={src:#x} n={n} srcwin={src_win} dstwin={dst_win}"
+        );
+    }
+
     /// Records what a string-producing call wrote and the memory around it.
     fn note_string(&mut self, api: &str, dst: u64, text: &str, extra: &str) {
         if dst == 0 {
@@ -609,6 +630,7 @@ impl HleDispatcher {
     /// Dispatches a single imported `(dll, symbol)` call from x86-64 guest code.
     pub fn dispatch(&mut self, dll: &str, symbol: &str, args: HleCallArgs) -> HleOutcome {
         self.call_count += 1;
+        self.path_note.clear();
         match symbol {
             // --- Process / thread / module ---
             "ExitProcess" | "TerminateProcess" => {
@@ -815,6 +837,7 @@ impl HleDispatcher {
                 let dst = args.rcx;
                 let val = (args.rdx & 0xFF) as u8;
                 let count = (args.r8 as usize).min(64 * 1024 * 1024);
+                self.note_copy(symbol, dst, dst, count as u64);
                 if dst != 0 && count > 0 {
                     let buf = vec![val; count];
                     let _ = self.vm.write_bytes(dst, &buf);
@@ -825,6 +848,7 @@ impl HleDispatcher {
                 let dst = args.rcx;
                 let src = args.rdx;
                 let count = (args.r8 as usize).min(64 * 1024 * 1024);
+                self.note_copy(symbol, dst, src, count as u64);
                 if dst != 0 && src != 0 && count > 0 {
                     let mut buf = vec![0u8; count];
                     if self.vm.read_bytes(src, &mut buf).is_ok() {
@@ -1060,6 +1084,7 @@ impl HleDispatcher {
             }
             "wcscpy_s" => {
                 let cap = args.rdx as usize;
+                self.note_copy(symbol, args.rcx, args.r8, (cap as u64) * 2);
                 if args.rcx != 0 && args.r8 != 0 && cap > 0 {
                     let s = self.vm.read_utf16_z(args.r8, cap.saturating_sub(1)).unwrap_or_default();
                     let mut bytes = Vec::with_capacity((s.len() + 1) * 2);
@@ -1073,6 +1098,7 @@ impl HleDispatcher {
             }
             "wcscat_s" => {
                 let cap = args.rdx as usize;
+                self.note_copy(symbol, args.rcx, args.r8, (cap as u64) * 2);
                 if args.rcx != 0 && args.r8 != 0 && cap > 0 {
                     let mut dst = self.vm.read_utf16_z(args.rcx, cap).unwrap_or_default();
                     let src_s = self.vm.read_utf16_z(args.r8, cap).unwrap_or_default();
@@ -1088,6 +1114,7 @@ impl HleDispatcher {
             }
             "strcpy_s" => {
                 let cap = args.rdx as usize;
+                self.note_copy(symbol, args.rcx, args.r8, cap as u64);
                 if args.rcx != 0 && args.r8 != 0 && cap > 0 {
                     let s = self.read_cstr(args.r8, cap.saturating_sub(1));
                     let mut out = s.into_bytes();
@@ -1099,6 +1126,7 @@ impl HleDispatcher {
             }
             "strcat_s" => {
                 let cap = args.rdx as usize;
+                self.note_copy(symbol, args.rcx, args.r8, cap as u64);
                 if args.rcx != 0 && args.r8 != 0 && cap > 0 {
                     let mut dst = self.read_cstr(args.rcx, cap);
                     let src_s = self.read_cstr(args.r8, cap);

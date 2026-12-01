@@ -31,6 +31,9 @@ static CONV_TRACE: AtomicU32 = AtomicU32::new(160);
 /// String-producing calls traced after startup, so what the guest's own
 /// strings contain can be compared with what our formatters wrote.
 static STR_TRACE: AtomicU32 = AtomicU32::new(200);
+/// Block copies traced after startup: the path that stops the title is built
+/// by a copy, so the copy that introduces the unknown bytes names its source.
+static MEM_TRACE: AtomicU32 = AtomicU32::new(300);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SEEN_WINMAIN: std::sync::OnceLock<Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
 
@@ -363,7 +366,23 @@ fn dispatch_hle_and_spawn_threads(
             && STR_TRACE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
                 .is_ok();
-        let noted = path_api || str_trace;
+        let mem_api = matches!(
+            entry.symbol.as_str(),
+            "memset"
+                | "memcpy"
+                | "memmove"
+                | "strcpy_s"
+                | "strcat_s"
+                | "wcscpy_s"
+                | "wcscat_s"
+        );
+        let mem_trace = mem_api
+            && hle.call_count > 36_000
+            && !hle.path_note.is_empty()
+            && MEM_TRACE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+                .is_ok();
+        let noted = path_api || str_trace || mem_trace;
         if hle.call_count <= 64 || first_unimpl || first_winmain || traced || noted || heartbeat || (is_milestone && hle.call_count <= 200_000) {
             let tag = if is_unimpl {
                 "UNIMPL"
@@ -373,6 +392,8 @@ fn dispatch_hle_and_spawn_threads(
                 "PATH"
             } else if str_trace {
                 "STR"
+            } else if mem_trace {
+                "MEM"
             } else if traced && hle.call_count > 64 {
                 "TRACE"
             } else if first_winmain {
@@ -390,7 +411,12 @@ fn dispatch_hle_and_spawn_threads(
                 let hex = hle.hex_bytes_pub(args.rcx, 48);
                 format!(" s1={s1:?} s2={s2:?} n={} s1hex={hex}", args.r8)
             } else if noted {
-                let stack = hle.hex_window_pub(cpu.rsp, 0, 128);
+                let stack_bytes = if mem_trace && !path_api && !str_trace {
+                    32
+                } else {
+                    128
+                };
+                let stack = hle.hex_window_pub(cpu.rsp, 0, stack_bytes);
                 let chain = hle.stack_chain(cpu.rsp, 16);
                 format!(
                     " rip={} rsp={:#x} chain={chain} {} stack={stack}",
