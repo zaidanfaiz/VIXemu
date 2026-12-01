@@ -1115,9 +1115,31 @@ public class LauncherActivity extends Activity {
         return list;
     }
 
+    private void appendLauncherLog(String msg) {
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            victoryDir.mkdirs();
+            String line = "[" + (System.currentTimeMillis() / 1000L) + "] [LAUNCHER] " + msg + "\n";
+            try (FileOutputStream out = new FileOutputStream(logFile, true)) {
+                out.write(line.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void launchRuntime() {
         saveConfig();
-        startActivity(new Intent(this, NativeActivity.class));
+        appendLauncherLog("Tap Play -> preflight System.loadLibrary(victory_android)");
+        try {
+            System.loadLibrary("victory_android");
+            appendLauncherLog("libvictory_android.so loaded cleanly -> starting NativeActivity");
+            startActivity(new Intent(this, NativeActivity.class));
+        } catch (Throwable t) {
+            appendLauncherLog("FATAL dlopen/loadLibrary failed: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            Toast.makeText(this, "Native load failed — see Runtime Logs", Toast.LENGTH_LONG).show();
+            currentTab = Tab.SETTINGS;
+            renderCurrentTab();
+        }
     }
 
     private void loadSavedConfig() {

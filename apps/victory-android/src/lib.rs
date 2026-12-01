@@ -108,6 +108,11 @@ impl Host {
             tracing::error!("InitWindow without a native window");
             return;
         };
+        boot::log_line(&format!(
+            "[WINDOW] InitWindow {}x{}",
+            window.width(),
+            window.height()
+        ));
         tracing::info!(
             width = window.width(),
             height = window.height(),
@@ -116,6 +121,10 @@ impl Host {
         match Renderer::new(&window, boot::cache_dir(), &boot::shader_dir()) {
             Ok(renderer) => {
                 let extent = renderer.extent();
+                boot::log_line(&format!(
+                    "[VULKAN] Renderer ready ({}x{})",
+                    extent.width, extent.height
+                ));
                 tracing::info!(
                     width = extent.width,
                     height = extent.height,
@@ -133,6 +142,7 @@ impl Host {
                 self.window = Some(window);
             }
             Err(error) => {
+                boot::log_line(&format!("[VULKAN ERROR] Renderer::new failed: {error:#}"));
                 tracing::error!(error = format!("{error:#}"), "Vulkan host failed");
                 self.running = false;
             }

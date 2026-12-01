@@ -88,6 +88,18 @@ try {
     if (-not ((& $nm -D --defined-only $staged) -match '\bandroid_main\b')) {
         throw "android_main is not exported from the stripped library"
     }
+    $needed = (& $readelf -d $staged | Select-String 'NEEDED') -join "`n"
+    $stagedCpp = Join-Path $jniLibs 'libc++_shared.so'
+    if ($needed -match 'libc\+\+_shared\.so') {
+        $ndkCpp = Join-Path $env:ANDROID_NDK_HOME 'toolchains\llvm\prebuilt\windows-x86_64\sysroot\usr\lib\aarch64-linux-android\libc++_shared.so'
+        if (-not (Test-Path $ndkCpp)) {
+            throw "libvictory_android.so needs libc++_shared.so but $ndkCpp was not found"
+        }
+        Copy-Item -Path $ndkCpp -Destination $stagedCpp -Force
+        Write-Host "staged: $stagedCpp (required by NEEDED)"
+    } elseif (Test-Path $stagedCpp) {
+        Remove-Item -Force $stagedCpp
+    }
     $size = (Get-Item $staged).Length / 1MB
     Write-Host "alignment: 16 KB (OK), android_main exported"
     Write-Host ("staged: {0} ({1:N1} MB)" -f $staged, $size)

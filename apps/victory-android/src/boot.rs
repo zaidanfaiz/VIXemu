@@ -8,8 +8,11 @@
 //! them; every tool and crate below `victory-core` then behaves exactly as it
 //! does on Windows.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use android_activity::AndroidApp;
 use victory_core::Config;
@@ -34,6 +37,13 @@ pub fn start(app: &AndroidApp) {
     install_env(&paths, &root);
     let _ = PATHS.set(paths);
     victory_core::logging::init("info");
+    install_panic_hook();
+    log_line(&format!(
+        "[BOOT] android_main entered (version={}, abi={}, sdk={})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH,
+        AndroidApp::sdk_version()
+    ));
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -72,6 +82,30 @@ pub fn runtime_log() -> PathBuf {
     PATHS
         .get()
         .map_or_else(|| PathBuf::from("/data/local/tmp/vixemu.log"), |paths| paths.data.join("vixemu.log"))
+}
+
+/// Appends one timestamped line to `<app files>/victory/vixemu.log` so every
+/// boot, Vulkan, FEXCore, and panic event is visible inside the app without ADB.
+pub fn log_line(line: &str) {
+    let path = runtime_log();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{secs}] {line}");
+    }
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log_line(&format!("[PANIC] {info}"));
+        prev(info);
+    }));
 }
 
 /// The cache root for this process: `<app files>/victory/cache`.

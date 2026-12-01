@@ -37,4 +37,8 @@ fn main() {
             println!("cargo:rustc-link-lib=static={optional}");
         }
     }
+    // FEXCore was built with ANDROID_STL=c++_static; link libc++ statically so
+    // libvictory_android.so does not fail dlopen looking for libc++_shared.so.
+    println!("cargo:rustc-link-lib=static=c++_static");
+    println!("cargo:rustc-link-lib=static=c++abi");
 }
