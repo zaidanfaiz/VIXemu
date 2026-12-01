@@ -303,7 +303,6 @@ impl HleDispatcher {
             "SetThreadPriority"
             | "SetThreadAffinityMask"
             | "SetThreadDescription"
-            | "SwitchToThread"
             | "SetProcessPriorityBoost"
             | "GetProcessPriorityBoost"
             | "SetThreadPriorityBoost"
