@@ -1,29 +1,32 @@
-//! Connects `victory-guest` and `victory_hle::android_d3d12` into the Android host.
+//! Connects `victory-guest`, `victory_hle::android_io::VirtualMount`, and
+//! `victory_hle::android_d3d12` into the Android host.
 //!
-//! Reads `launcher.cfg` (or auto-scans `<files>/victory/titles/*.exe`),
-//! validates the 4 KiB FEXCore page requirement, parses the selected PE32+
-//! executable (bounded to 256 MiB so multi-GB archives are never buffered),
-//! maps it into 4 KiB guest virtual memory, binds non-null import trampolines,
-//! spawns the main thread TEB/TLS, and audits the D3D12.X COM vtables.
+//! Reads `launcher.cfg` (`game_dir`, `exe`, `driver`), mounts the entire game
+//! folder as virtual console drive `G:\` (zero-copy `pread` access to assets),
+//! maps the PE32+ executable into 4 KiB guest virtual memory, binds non-null
+//! Win64 import trampolines, spawns the main thread TEB/TLS, and runs the
+//! initial `JitBackend` entry handshake.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use victory_gpu::vulkan::Budget;
 use victory_guest::{
-    DEFAULT_STACK_BYTES, FexConfig, REQUIRED_PAGE_SIZE, StubFexBackend, ThreadPool,
-    TrampolineTable, map_image,
+    CpuContext, DEFAULT_STACK_BYTES, ExitReason, FexConfig, JitBackend, REQUIRED_PAGE_SIZE,
+    StubFexBackend, ThreadPool, TrampolineTable, map_image,
 };
 use victory_hle::android_d3d12::D3d12DeviceBridge;
+use victory_hle::android_io::VirtualMount;
 use victory_hle::android_mem::{VirtualMemory, VmBudget};
 use victory_pe::ImageInfo;
 
 /// Upper safety ceiling for reading a PE executable into `ImageInfo::parse`.
 const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Summary of the guest probe executed on startup.
+/// Summary of the guest session booted from `launcher.cfg`.
 pub struct GuestSession {
     pub status_tag: String,
+    pub _mount: VirtualMount,
     pub _vm: VirtualMemory,
     pub _trampolines: Option<TrampolineTable>,
     pub _threads: ThreadPool,
@@ -32,15 +35,21 @@ pub struct GuestSession {
 }
 
 impl GuestSession {
-    /// Probes the selected `.exe` from `config_path` (or auto-detects the first
-    /// `.exe` inside `titles_dir`) and prepares the guest VM, trampolines,
-    /// main thread TEB, and D3D12.X bridge.
     pub fn probe(config_path: &Path, titles_dir: &Path, cache_dir: &Path) -> Self {
-        let (selected_exe, driver) = read_launcher_cfg(config_path);
+        let (game_dir, selected_exe, driver) = read_launcher_cfg(config_path);
         tracing::info!(driver = %driver, "launcher GPU driver selection");
+
+        let mut mount = VirtualMount::new();
+        if let Some(dir) = &game_dir
+            && dir.is_dir()
+        {
+            mount.mount('G', dir.clone());
+            tracing::info!(drive = "G:", root = %dir.display(), "mounted zero-copy game folder");
+        }
 
         let exe_path = selected_exe
             .filter(|p| p.is_file())
+            .or_else(|| game_dir.as_deref().and_then(find_first_exe))
             .or_else(|| find_first_exe(titles_dir));
 
         let mut vm = VirtualMemory::new(0x1000_0000, VmBudget::phone());
@@ -54,7 +63,7 @@ impl GuestSession {
             multiblock: true,
             code_cache_dir: cache_dir.join("fex-cache"),
         };
-        let jit = StubFexBackend::new(fex_cfg).ok();
+        let mut jit = StubFexBackend::new(fex_cfg).ok();
 
         let Some(path) = exe_path else {
             tracing::info!(
@@ -64,6 +73,7 @@ impl GuestSession {
             );
             return Self {
                 status_tag: "EXE:NONE".into(),
+                _mount: mount,
                 _vm: vm,
                 _trampolines: None,
                 _threads: threads,
@@ -82,6 +92,7 @@ impl GuestSession {
                 tracing::warn!(exe = %file_name, %err, "cannot stat title executable");
                 return Self {
                     status_tag: "EXE:ERR".into(),
+                    _mount: mount,
                     _vm: vm,
                     _trampolines: None,
                     _threads: threads,
@@ -98,6 +109,7 @@ impl GuestSession {
             );
             return Self {
                 status_tag: "EXE:TOOBIG".into(),
+                _mount: mount,
                 _vm: vm,
                 _trampolines: None,
                 _threads: threads,
@@ -112,6 +124,7 @@ impl GuestSession {
                 tracing::warn!(exe = %file_name, %err, "failed reading title executable");
                 return Self {
                     status_tag: "EXE:READERR".into(),
+                    _mount: mount,
                     _vm: vm,
                     _trampolines: None,
                     _threads: threads,
@@ -127,6 +140,7 @@ impl GuestSession {
                 tracing::warn!(exe = %file_name, %err, "file is not a valid x86-64 PE32+ image");
                 return Self {
                     status_tag: "EXE:BADPE".into(),
+                    _mount: mount,
                     _vm: vm,
                     _trampolines: None,
                     _threads: threads,
@@ -146,6 +160,17 @@ impl GuestSession {
                     }
                 }
                 let main_thread = threads.spawn(&mut vm, DEFAULT_STACK_BYTES).ok();
+                let mut ctx = CpuContext {
+                    rip: mapped.entry_va,
+                    rsp: main_thread.map(|t| t.initial_rsp).unwrap_or(0),
+                    gs_base: main_thread.map(|t| t.teb_va).unwrap_or(0),
+                    ..CpuContext::default()
+                };
+                let jit_status = match jit.as_mut().map(|j| j.run_until_exit(&mut ctx)) {
+                    Some(Ok(ExitReason::NotAttached)) => "FEX_STUB",
+                    Some(Ok(_)) => "RUNNING",
+                    _ => "NO_JIT",
+                };
                 tracing::info!(
                     exe = %file_name,
                     base = format_args!("{:#x}", mapped.base),
@@ -154,10 +179,12 @@ impl GuestSession {
                     imports = mapped.import_slots.len(),
                     tid = main_thread.map(|t| t.tid).unwrap_or(0),
                     d3d12_vtables_safe = vtables_ok,
-                    "guest PE32+ mapped and ready for FEXCore JIT"
+                    jit = jit_status,
+                    "guest PE32+ mapped and handed to JIT boundary"
                 );
                 Self {
-                    status_tag: format!("EXE:{} OK", file_name),
+                    status_tag: format!("EXE:{} {}", file_name, jit_status),
+                    _mount: mount,
                     _vm: vm,
                     _trampolines: tramps,
                     _threads: threads,
@@ -169,6 +196,7 @@ impl GuestSession {
                 tracing::warn!(exe = %file_name, error = format!("{err:#}"), "failed mapping PE32+ into guest VM");
                 Self {
                     status_tag: "EXE:MAPERR".into(),
+                    _mount: mount,
                     _vm: vm,
                     _trampolines: None,
                     _threads: threads,
@@ -180,11 +208,12 @@ impl GuestSession {
     }
 }
 
-fn read_launcher_cfg(path: &Path) -> (Option<PathBuf>, String) {
+fn read_launcher_cfg(path: &Path) -> (Option<PathBuf>, Option<PathBuf>, String) {
+    let mut game_dir = None;
     let mut exe = None;
     let mut driver = "System Adreno Vulkan (Default)".to_owned();
     let Ok(text) = fs::read_to_string(path) else {
-        return (exe, driver);
+        return (game_dir, exe, driver);
     };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -192,12 +221,13 @@ fn read_launcher_cfg(path: &Path) -> (Option<PathBuf>, String) {
         };
         let v = v.trim();
         match k.trim() {
+            "game_dir" if !v.is_empty() => game_dir = Some(PathBuf::from(v)),
             "exe" if !v.is_empty() => exe = Some(PathBuf::from(v)),
             "driver" if !v.is_empty() => driver = v.to_owned(),
             _ => {}
         }
     }
-    (exe, driver)
+    (game_dir, exe, driver)
 }
 
 fn find_first_exe(dir: &Path) -> Option<PathBuf> {
