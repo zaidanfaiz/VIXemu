@@ -26,7 +26,9 @@ mod image_watch;
 pub use victory_gpu::frame_phase;
 
 pub mod android_io;
+pub mod android_mem;
 pub mod android_sync;
+pub mod android_vtable;
 pub mod modules;
 mod registry;
 pub mod runtime;
