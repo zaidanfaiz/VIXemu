@@ -791,6 +791,123 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(0)
             }
+            "strtok_s" => {
+                let mut p = if args.rcx != 0 {
+                    args.rcx
+                } else if args.r8 != 0 {
+                    self.vm.read_u64(args.r8).unwrap_or(0)
+                } else {
+                    0
+                };
+                if p == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let delim = self.read_cstr(args.rdx, 256).into_bytes();
+                let mut b = [0u8; 1];
+                // Skip leading delimiters
+                for _ in 0..65536 {
+                    if self.vm.read_bytes(p, &mut b).is_err() || b[0] == 0 {
+                        if args.r8 != 0 {
+                            let _ = self.vm.write_u64(args.r8, 0);
+                        }
+                        return HleOutcome::Return(0);
+                    }
+                    if !delim.contains(&b[0]) {
+                        break;
+                    }
+                    p += 1;
+                }
+                let tok_start = p;
+                for _ in 0..65536 {
+                    if self.vm.read_bytes(p, &mut b).is_err() || b[0] == 0 {
+                        if args.r8 != 0 {
+                            let _ = self.vm.write_u64(args.r8, 0);
+                        }
+                        return HleOutcome::Return(tok_start);
+                    }
+                    if delim.contains(&b[0]) {
+                        let _ = self.vm.write_bytes(p, &[0u8]);
+                        if args.r8 != 0 {
+                            let _ = self.vm.write_u64(args.r8, p + 1);
+                        }
+                        return HleOutcome::Return(tok_start);
+                    }
+                    p += 1;
+                }
+                HleOutcome::Return(tok_start)
+            }
+            "MultiByteToWideChar" => {
+                let src_va = args.r8;
+                let cb_mb = args.r9 as i32;
+                let dst_va = self.read_stack_arg(args, 0);
+                let cch_wc = self.read_stack_arg(args, 1) as i32;
+                if src_va == 0 || cb_mb == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let input_str = if cb_mb < 0 {
+                    let mut s = self.read_cstr(src_va, 65536);
+                    s.push(' ');
+                    s
+                } else {
+                    let len = (cb_mb as usize).min(65536);
+                    let mut buf = vec![0u8; len];
+                    if self.vm.read_bytes(src_va, &mut buf).is_err() {
+                        return HleOutcome::Return(0);
+                    }
+                    String::from_utf8_lossy(&buf).into_owned()
+                };
+                let utf16: Vec<u16> = input_str.encode_utf16().collect();
+                if cch_wc <= 0 || dst_va == 0 {
+                    return HleOutcome::Return(utf16.len() as u64);
+                }
+                if (cch_wc as usize) < utf16.len() {
+                    self.last_error = 122; // ERROR_INSUFFICIENT_BUFFER
+                    return HleOutcome::Return(0);
+                }
+                let mut out_bytes = Vec::with_capacity(utf16.len() * 2);
+                for u in &utf16 {
+                    out_bytes.extend_from_slice(&u.to_le_bytes());
+                }
+                let _ = self.vm.write_bytes(dst_va, &out_bytes);
+                self.last_error = 0;
+                HleOutcome::Return(utf16.len() as u64)
+            }
+            "WideCharToMultiByte" => {
+                let src_va = args.r8;
+                let cch_wc = args.r9 as i32;
+                let dst_va = self.read_stack_arg(args, 0);
+                let cb_mb = self.read_stack_arg(args, 1) as i32;
+                if src_va == 0 || cch_wc == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let input_str = if cch_wc < 0 {
+                    let mut s = self.vm.read_utf16_z(src_va, 65536).unwrap_or_default();
+                    s.push(' ');
+                    s
+                } else {
+                    let count = (cch_wc as usize).min(65536);
+                    let mut raw = vec![0u8; count * 2];
+                    if self.vm.read_bytes(src_va, &mut raw).is_err() {
+                        return HleOutcome::Return(0);
+                    }
+                    let units: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&units)
+                };
+                let bytes = input_str.as_bytes();
+                if cb_mb <= 0 || dst_va == 0 {
+                    return HleOutcome::Return(bytes.len() as u64);
+                }
+                if (cb_mb as usize) < bytes.len() {
+                    self.last_error = 122; // ERROR_INSUFFICIENT_BUFFER
+                    return HleOutcome::Return(0);
+                }
+                let _ = self.vm.write_bytes(dst_va, bytes);
+                self.last_error = 0;
+                HleOutcome::Return(bytes.len() as u64)
+            }
             "GetPackagesByPackageFamily" => HleOutcome::Return(15700), // APPMODEL_ERROR_NO_PACKAGE
             "GetThreadGroupAffinity" => {
                 if args.rdx != 0 {
