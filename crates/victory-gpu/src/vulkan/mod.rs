@@ -23,13 +23,13 @@
 //! The Android host builds and draws all three, so they are exercised every
 //! frame rather than waiting for a caller.
 //!
-//! What is next, still in dependency order: vertex input, which is the one
-//! piece of a PSO description `State` cannot express yet (a title names its
-//! elements by DXIL semantic, a translated module by location); then the
-//! descriptor heap as the title sees it on `UPDATE_AFTER_BIND` sets; then the
-//! resource states its command stream asks for; and finally command lists,
-//! which is where [`crate::list`]'s put-pointer protocol lands on
-//! `VkCommandBuffer`.
+//! What is next, still in dependency order: vertex input attributes, which is
+//! the one piece of a PSO description `State` cannot express yet (a title names
+//! its elements by DXIL semantic, a translated module by location; this title's
+//! vertex stage fetches from a texel buffer instead); then the descriptor heap
+//! as the title sees it on `UPDATE_AFTER_BIND` sets; then the resource states
+//! its command stream asks for; and finally command lists, which is where
+//! [`crate::list`]'s put-pointer protocol lands on `VkCommandBuffer`.
 
 pub mod barrier;
 pub mod command;

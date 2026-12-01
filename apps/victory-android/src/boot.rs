@@ -151,15 +151,20 @@ fn report_config() {
 fn report_layers() {
     tracing::info!("layer: victory-pe, victory-formats, victory-game, victory-pipeline, victory-shader: portable, in this APK");
     tracing::info!(
-        "layer: victory-loader: prepares and resolves images, but executing the \
-         title's x86-64 code needs a translation to ARM64 this fork does not have"
+        "layer: victory-guest: PE mapping, Win64 trampolines, TEB/TLS and guest \
+         threads; FEXCore executes the title's x86-64 code (stub backend when \
+         VICTORY_FEXCORE_DIR was not set at build time)"
+    );
+    tracing::info!(
+        "layer: victory-hle: Android dispatcher for the Win32/UCRT/CRT surface, \
+         virtual memory, sync, streaming files and GDK startup objects, plus \
+         guarded D3D12.X creation stubs"
     );
     tracing::info!(
         "layer: victory-gpu: D3D12 on host D3D12 on Windows; on Android a Vulkan \
          backend, which has pipeline state from a description, descriptor \
-         layouts, a texture path and a four-target pass, and no command lists \
-         yet"
+         layouts, a texture path, a title vertex texel buffer and a four-target \
+         pass, and no guest command lists yet"
     );
-    tracing::info!("layer: victory-hle: Xbox system modules, no Android host for them yet");
     tracing::info!("see docs/android.md for what each of those takes");
 }

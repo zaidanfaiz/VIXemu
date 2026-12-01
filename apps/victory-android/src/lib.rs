@@ -2,22 +2,21 @@
 //!
 //! This is the phone-side counterpart of `apps/victory`. The desktop front end
 //! is a command line that opens a Win32 window and drives a title through the
-//! Windows loader; Android has no command line, no Win32 window, and no way to
-//! run the title's x86-64 image at all, so the entry point is an
-//! `ANativeActivity` (`android_main` below), the window arrives as an
-//! `ANativeWindow`, and the files live in the app's private directory.
+//! Windows loader; Android has no command line, no Win32 window, and no x86-64
+//! CPU, so the entry point is an `ANativeActivity` (`android_main` below), the
+//! window arrives as an `ANativeWindow`, and the files live in the app's
+//! private directory.
 //!
-//! What is here is deliberately the *host*: the portable crates (`victory-pe`,
-//! `victory-shader`, `victory-formats`, `victory-game`, `victory-pipeline`)
-//! know nothing about it and keep working unchanged. What is not here, and
-//! cannot be until it exists, is the part that makes a title run: an
-//! x86-64-to-ARM64 translation of the title's own code and a D3D12-to-Vulkan
-//! backend. `docs/android.md` states both plainly, with what each one touches.
+//! What is here is the *host*: a Vulkan device and swap chain on the phone's
+//! adapter, the in-game HUD and gamepad, and a `GuestSession` that maps the
+//! title with `victory-guest`, executes its x86-64 code on FEXCore, and routes
+//! its imports to `victory-hle::android_dispatch`. The launcher in `android/`
+//! chooses the game folder and writes the configuration this file reads.
 //!
-//! The milestone this file does reach is the one every later step needs: a
-//! Vulkan device on the phone's adapter and a swap chain on the activity's
-//! surface, presenting a frame every frame, with the pipeline cache and the
-//! shader translator's host limits set from what the driver actually reports.
+//! What is still missing is the bridge from the running guest to the frame: the
+//! title's `D3D12.X` command stream is answered by guarded HLE stubs, not yet
+//! recorded into `victory-gpu`'s Vulkan backend. `docs/android.md` states what
+//! each remaining layer touches.
 
 #![cfg(target_os = "android")]
 

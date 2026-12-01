@@ -3,21 +3,24 @@
 The desktop build runs an Xbox Series title by mapping its original x86-64
 image into the process and letting the host's own Windows loader and D3D12
 driver do the work. Android has neither an x86-64 CPU to run that image on nor
-D3D12 to draw with, so the port splits into three layers, and only the first
-two of them are code you can build today.
+D3D12 to draw with, so the port splits into four layers: a Java launcher, a
+native host, a guest CPU/JIT runtime, and an HLE that stands in for Windows and
+the GDK. The first three are in the APK today; the fourth is the surface still
+being filled in.
 
 | Layer | State | Where |
 |---|---|---|
-| Portable crates: PE analysis, formats, containers, shader translation, offline conversion | builds for `aarch64-linux-android` | `victory-pe`, `victory-formats`, `victory-game`, `victory-pipeline`, `victory-shader` |
-| Shaders: DXIL in, SPIR-V out, on the CPU | **done**, runs on the phone | `victory-dxil` |
-| Host: native activity, Vulkan device and swap chain, app-private storage, logcat | **done**, builds into an APK | `apps/victory-android`, `android/` |
-| Title execution: x86-64 code on ARM64 | **missing** — needs a translation layer | `victory-loader` (today: Windows only) |
-| Graphics: D3D12 on host D3D12 | **missing** — the Vulkan backend has started: pipeline state from a description (multi-target included), descriptor layouts from reflection, one texture path; no command lists yet | `victory-gpu` (executor today: `cfg(windows)` D3D12; `vulkan` for Android) |
-| Xbox system modules | **missing** — needs an Android host for threads, TLS, files, audio, GameInput | `victory-hle` (today: Windows only) |
+| Launcher | **done** — game folder library, per-game `.exe`, driver picker, self-test, logs, HUD/gamepad settings | `android/app/src/main/java/com/victory/android/LauncherActivity.java` |
+| Host | **done** — NativeActivity, Vulkan device and swap chain, frame loop, pipeline cache, HUD, virtual gamepad, custom Vulkan driver | `apps/victory-android` |
+| Guest execution | **works for startup** — PE mapping, Win64 trampolines, TEB/TLS, guest threads and FEXCore JIT in process; reaches `WinMain` | `crates/victory-guest`, `victory-pe` |
+| HLE | **partial** — Win32/UCRT/CRT, virtual memory, sync, streaming files, GDK startup objects and guarded `D3D12.X` creation stubs | `crates/victory-hle/src/android_*` |
+| Graphics | **partial** — the Vulkan backend translates and draws the title's shaders from a host plan; the title's `D3D12.X` command stream is not connected to it | `victory-gpu/src/vulkan`, `victory-hle/src/android_d3d12.rs` |
+| Desktop path | unchanged — `victory-loader` maps the image natively on Windows and `victory-gpu` uses host D3D12 | `crates/victory-loader`, `apps/victory` |
 
-The host is the milestone to build first because everything else has to be
-proven against something: a driver that opens, a surface that presents, and a
-log that says what happened. It is deliberately small.
+Two facts shape everything below. FEXCore requires **4 KiB kernel pages**, so a
+16 KiB-page device cannot run a title at all. And the HLE is not a port of the
+Windows modules: Android has no Win32 to pass calls through to, so
+`android_dispatch.rs` implements the import surface itself.
 
 ## One-time setup
 
@@ -40,7 +43,28 @@ put the NDK's `clang` on `PATH` and set `CC_…`/`AR_…` for crates with C code
 
 ## Build
 
-Windows:
+FEXCore is not vendored. The script clones FEX-Emu, cross-compiles
+`BUILD_FEXCORE_ONLY` for `arm64-v8a` with Ninja, compiles
+`crates/victory-guest/cpp/fex_shim.cpp` against it, and copies every static
+archive into an output directory outside the repository:
+
+```powershell
+.\scripts\build-fexcore-android.ps1 `
+    -Ndk C:\path\to\android-ndk-r27c `
+    -FexSourceDir D:\src\FEX `
+    -BuildDir D:\src\fex-android-build `
+    -OutDir D:\src\fex-android-out
+
+$env:VICTORY_FEXCORE_DIR = 'D:\src\fex-android-out'
+```
+
+`victory-guest/build.rs` looks for `libFEXCore.a` and
+`libvixemu_fex_shim.a` there and links every other archive it finds, so a
+missing or partial directory is a warning and a stub build, not a broken link.
+The stub backend still lets the Vulkan host and the self-test run; a title
+reports `FEX_STUB`.
+
+Then build and package the app:
 
 ```powershell
 .\scripts\build-android.ps1 -Assemble
@@ -68,8 +92,14 @@ cp target/aarch64-linux-android/release/libvictory_android.so \
 cd android && ./gradlew assembleDebug        # or assembleRelease
 ```
 
-The script also refuses a library whose `LOAD` segments are not 16 KB aligned,
-which is what Android 15 requires and what the Play Store checks on upload.
+After staging, the script checks what a device would check:
+
+* every `LOAD` segment is 16 KB aligned (Android 15 / Play Store);
+* `android_main` and `ANativeActivity_onCreate` are exported (a stripped
+  library without the latter makes `NativeActivity` crash);
+* no unresolved `FEXCore`, `vixemu_fex_`, `fmt`, `XXH` or `cephes` symbols
+  (a `dlopen` failure on the phone otherwise);
+* `libc++_shared.so` is staged only when the ELF says it is `NEEDED`.
 
 Signing a release build is environmental, so no key material lives here:
 
@@ -92,198 +122,137 @@ a meaning on a phone.
 cargo check --workspace --exclude victory --target aarch64-linux-android
 ```
 
-## What this port touches, for review
+## The launcher
 
-| Path | Change |
-|---|---|
-| `apps/victory-android/` | new: the Android host (entry point, logcat, Vulkan) |
-| `android/` | new: the Gradle project, manifest, and the packaging rules |
-| `scripts/android/env.ps1`, `env.sh` | new: NDK/SDK/JDK discovery |
-| `scripts/build-android.ps1`, `.sh` | new: build, strip, check alignment, package |
-| `.cargo/config.toml` | `aarch64-linux-android` linker and 16 KB page flags |
-| `rust-toolchain.toml` | the Android target joins the pinned toolchain |
-| `crates/victory-core/src/logging.rs` | tracing goes to logcat on Android |
-| `crates/victory-core/Cargo.toml` | `android_logger` and `log`, target-gated |
-| `crates/victory-loader/src/lib.rs` | `crash` and `publish` are Windows-only, and now say so |
-| `crates/victory-gpu/src/list.rs`, `resource.rs` | non-Windows answers for two host-only questions |
-| `crates/victory-hle/src/` | the Windows-only edges of four modules are gated |
-| `README.md` | a pointer to this file |
+`LauncherActivity` is the app's real entry point. It is Java, and deliberately
+does no execution or rendering: it selects and remembers what the native side
+should open.
 
-Nothing in those crates changes behaviour on Windows: every edit adds a
-`cfg(not(windows))` counterpart or turns an existing Windows-only assumption
-into an explicit gate.
+1. **Games.** A game folder is added through the system picker or by a path; it
+   is scanned for `.exe` files, shown with a cover if one is found, and
+   remembered in `SharedPreferences`. Multiple folders and per-folder games are
+   a list, not one slot.
+2. **Launch.** The selected folder and `.exe`, the driver choice, the FEXCore
+   multiblock flag and the gamepad/HUD options are written to
+   `<files>/victory/launcher.cfg`, then `android.app.NativeActivity` starts.
+3. **Self-Test.** Starts the native activity without a game. The host runs a
+   built-in x86-64 PE through `victory-guest` (imports, trampolines, TEB/TLS,
+   HLE dispatch) and the Vulkan frame loop, so the plumbing is diagnosable
+   without a dump.
+4. **Settings.** System Adreno Vulkan or an imported Turnip `.so`/`.zip`;
+   multiblock; gamepad on/off, HUD on/off, opacity and scale; log viewer and
+   export.
+5. **About.** Device model, Android API, kernel page size, Vulkan version,
+   active driver and the size of the log.
 
-## What the APK is, and what it proves
+The page size line is not decoration: a 16 KiB-page device will start the app
+and draw the host frame, but FEXCore refuses to start a title.
 
-There is no Java or Kotlin in it. The activity is the framework's own
-`android.app.NativeActivity`, which loads `libvictory_android.so` and calls its
-`android_main`, so the whole app is one `.so` plus a manifest. On launch it:
+## What the native app does
 
-1. installs `VICTORY_DATA_DIR`, `VICTORY_CACHE_DIR` and `HOME` under
-   `<app>/files/victory` and starts the logcat logger;
-2. enumerates Vulkan devices, logs each one with vendor, driver version and
-   limits, and prefers the integrated, phone-vendor adapter;
-3. creates the instance, the `VK_KHR_android_surface` on the activity's
+There is no Kotlin, but there is Java for the launcher; everything below it is
+`libvictory_android.so`. `boot.rs` installs the environment before any crate
+reads it, starts the logcat logger and the in-app log, and reports the layers.
+Then `android_main`:
+
+1. creates the Vulkan instance, the `VK_KHR_android_surface` on the activity's
    `ANativeWindow`, the device, the swap chain and the render pass;
-4. publishes the phone's subgroup size to `victory-shader`
+2. publishes the phone's subgroup size to `victory-shader`
    (`set_host_max_wave`), because the translator's wave-size assumption is a
    desktop default otherwise;
-5. loads and saves a Vulkan pipeline cache under the cache directory, which is
-   the Android counterpart of `victory warm`'s cache and the difference between
-   a first launch that stutters and one that does not;
-6. draws a full-screen triangle over the clear, tinted from a mapped uniform
-   buffer, through a pipeline built against the swap chain's render pass and
-   its own pipeline cache;
-7. uploads a 256x256 image through a staging buffer and a layout transition,
-   and draws it over the title's clear from a descriptor set whose layout came
-   out of the shaders' own SPIR-V;
-8. presents, rebuilding the swap chain on a real resize, and writes a line to
-   logcat when it cannot.
+3. loads and saves a Vulkan pipeline cache under the cache directory, which is
+   the Android counterpart of `victory warm`'s cache;
+4. loads the title's containers from `<files>/victory/shaders` if present, and
+   builds the fill and, when the image has one, the four-target pass;
+5. uploads the texture / synthetic vertex texel buffer and creates the HUD and
+   virtual-gamepad overlay;
+6. starts `GuestSession`, which reads `launcher.cfg`, picks a title folder,
+   mounts it and runs the guest on its own thread;
+7. draws every frame, updates the HUD from the guest's live status, rebuilds
+   the swap chain on a real resize, and writes a line when something cannot be
+   drawn.
 
-The triangle is the interesting part. Its two stages are DXIL — HLSL compiled
-by `dxc`, the shape `victory-shader` emits for the console — translated to
-SPIR-V on the phone by `victory-dxil` (`crates/victory-dxil`), so the renderer
-receives plain SPIR-V words and nothing else. `naga` carries the same shader as
-WGSL and is what the host falls back to when the translation cannot run, so the
-pipeline still draws and logcat says which road it took. It has no vertex
-buffer (positions come from the vertex index), one varying, one uniform buffer
-and one colour target: the smallest pipeline that still exercises everything a
-translated console shader needs.
+Input is read even while nothing consumes it: Android stops delivering
+`InputAvailable` until the queue is drained. The virtual gamepad translates
+touch/key events into a gamepad state that is drawn on the HUD; the title's own
+GameInput path is HLE, not wired to this state yet. The EXIT button (or Back)
+returns to the launcher.
 
-Watch it:
+A custom Turnip driver is loaded with `ash::Entry::load_from` when selected; if
+it fails, the host logs the error and falls back to the system Vulkan loader
+rather than failing the launch.
 
-```bash
-adb logcat -s victory:V
-```
+## Guest execution
 
-A healthy start, captured from a Galaxy S25 Ultra (`SM-S938W`, Android 17,
-SDK 37, Adreno 830) at 3120x1440, presenting at 62 fps on 4 KB pages:
+`victory-guest` is the Android counterpart of `victory-loader`. It does not use
+the Windows PE loader; it lays the image out itself in a 4 KiB guest address
+space:
 
-```
-V/victory: victory_android::boot: victory Android host version=0.1.0 abi=aarch64 sdk=37
-V/victory: victory_android::boot: files data=/data/user/0/com.victory.android/files/victory cache=...
-V/victory: victory_android::render: Vulkan instance api=1.1.0
-V/victory: victory_android::render: Vulkan device device=Adreno (TM) 830 vendor=Qualcomm vendor_id=0x5143
-             device_id=0x44050001 kind=INTEGRATED_GPU api=1.3.284 driver=512.800.64
-V/victory: victory_android::render: Vulkan limits subgroup_size=64 max_subgroup_size=64 lanes=64
-             max_push_constants=256 max_storage_buffer_range=2147483647 max_descriptor_sets=7
-V/victory: victory_android::render: swap chain format=R8G8B8A8_UNORM present_mode=FIFO images=4
-             extent=3120x1440 transform=ROTATE_90 composite_alpha=INHERIT min_images=4 max_images=64
-V/victory: victory_android: Vulkan host ready width=3120 height=1440
-V/victory: victory_android::render: loaded the Vulkan pipeline cache bytes=32
-V/victory: victory_android::render: presenting frames=313 fps=62.6 extent=3120x1440 queue=0
-```
+* `victory-pe` parses PE32+ (machine, sections, imports, TLS, relocations).
+* `pe_map.rs` reserves and commits the image at its preferred base (or the
+  first free 64 KiB-aligned range), copies sections, applies `DIR64`
+  relocations and returns every IAT slot that needs a trampoline.
+* `trampoline.rs` emits per-import ARM64 stubs. Each stub carries an import id;
+  the FEXCore shim stops on it and calls back into Rust, which dispatches to the
+  Android HLE and writes `rax` before resuming. `GetProcAddress` adds a symbol
+  to the same table at runtime.
+* `teb.rs` allocates each guest thread's stack, TEB, 64 KiB TLS region and PEB,
+  fills the Win64 TEB fields (`gs:[0x30]` self pointer, stack bounds, TID, TLS
+  array, PEB), and caps the pool at 32 threads.
+* `fex.rs` configures FEXCore: 64-bit mode, optional multiblock, AVX/AVX2 via
+  NEON, a 128 KiB call/return stack, x86-64 GDT descriptors, and a synchronous
+  exception handler. A guest fault returns `addr` and `rip` instead of taking
+  the process down.
+* `guest.rs` in the app owns the session: it reads `launcher.cfg`, finds the
+  `.exe`, mounts `G:`, `D:`, `T:` and `C:` on that folder, maps the image,
+  emits trampolines, spawns the main thread, starts the JIT, and turns every
+  `CreateThread` into a real host thread with its own TEB and FEXCore state.
 
-`bytes=32` is the whole story of the Adreno pipeline cache: the driver accepts
-an initial cache and returns a 32-byte header, never the compiled pipelines a
-desktop driver would serialise. The path is wired anyway, because the desktop
-counterpart (`victory warm`) is where the cost shows up and some mobile
-drivers do return data.
+The main thread and every worker run FEXCore concurrently; `CreateThread` /
+`ResumeThread` / `ExitThread` are HLE calls, and the worker waits for
+`CREATE_SUSPENDED` to be cleared before it starts translating. When the main
+thread exits, the stop flag is set and workers stop on their next HLE call.
 
-The `lanes=64` is the number that matters to the shader side: Adreno 830 reports
-a 64-lane subgroup, and the host hands that to `victory-shader` instead of the
-desktop default.
+The runtime log carries the executable, base, entry, stack and TEB addresses,
+relocation/IAT counts, thread starts, a heartbeat after the startup threshold,
+the first call through every unimplemented import, startup milestones
+(`CreateFile*`, `GameInputCreate`, `D3D12CreateDevice*`, `XAudio2Create`,
+`XGameRuntimeInitialize`, `XTaskQueueCreate`, `XUserAddAsync`), and on a fault
+the 64-byte register context plus the last HLE import.
 
-### What the device found
+## The HLE surface
 
-Three things only hardware shows, kept here so the next layer does not repeat
-them:
+`android_dispatch.rs` is a single import dispatcher because Android has no
+`LoadLibrary`/`GetProcAddress` to hand a call to Windows for. Its coverage, by
+area:
 
-- `VK_SUBOPTIMAL_KHR` comes back from `vkQueuePresentKHR` on Adreno while the
-  window's geometry settles, and an `ANativeWindow` resize callback can fire for
-  a size that did not change. Rebuilding the swap chain for either produces a
-  loop that never draws: the first build on the phone did exactly that, 313
-  frames turned into 313 rebuilds. `Renderer::resize` now ignores a same-size
-  request and `draw` rebuilds only on `VK_ERROR_OUT_OF_DATE_KHR` or a real size
-  change.
-- The Adreno surface lists `INHERIT` as its only supported composite alpha
-  mode and accepts `OPAQUE` anyway. The host now picks the first supported mode
-  rather than the one it would prefer.
-- `ash` 0.38's `push_next` takes and returns the struct by value. Written as
-  `let _ = props.push_next(..)` it silently drops the whole `p_next` chain, and
-  the driver reports `subgroupSize = 0` for both the core and the
-  `VK_EXT_subgroup_size_control` structs.
+| Area | What is answered |
+|---|---|
+| Process / thread / module | `ExitProcess`, `ExitThread`, `CreateThread`, `ResumeThread`, priorities and affinity, `GetCurrent*`, `GetModuleHandle*`, `LoadLibrary*`, `FreeLibrary`, `GetCommandLine*`, `GetModuleFileName*` |
+| Timing | `Sleep`, `SwitchToThread`, tick/time, `GetSystemTimeAsFileTime`, CRT `_time*` |
+| CRT / UCRT | `str*`, `wcs*`, `_str*`, `mem*`, `v*printf`/`v*sprintf` formatting, `strtok_s`, `_stricmp`/`_strnicmp`, multibyte/wide conversion, heap wrappers, UCRT global page (`__p__commode`, `__p__fmode`, `__p___argc`, `__p___argv`, `__p___wargv`, `__p__environ`, `__p__wenviron`) |
+| Virtual memory | `VirtualAlloc`/`VirtualFree`/`VirtualProtect`, `XMem*`, over a bounded 4 KiB `VirtualMemory`; region backing is real `mmap`/`mprotect` on Android |
+| Sync | events, semaphores, mutexes, critical sections (recursive), SRW locks, condition variables, `WaitForSingleObject*`, `WaitForMultipleObjects`; waits and sleeps release the HLE mutex |
+| Files | `CreateFile*`, `ReadFile`/`WriteFile`, `SetFilePointer`, `GetFileSize*`, `GetFileAttributes*`, `FindFirstFile*`/`FindNextFile*`, `DeleteFile*`, `CreateDirectory*`; virtual drives resolve to a host folder and reads use positioned `pread` with an explicit window budget |
+| GDK / Xbox | `XGameRuntimeInitialize`, `XTaskQueue*`, `XUser*`, `XGame*`, `QueryApiImpl`, `GameInputCreate`, `XAudio2Create`, `XErrorReport`, `GetPackagesByPackageFamily`, registry calls return `ERROR_FILE_NOT_FOUND` |
+| D3D12.X | `D3D12CreateDevice`, `D3D12CreateDeviceX`, `D3D12ConfigureVirtualMemoryX`, debug/factory/serialise stubs; the device is a guarded COM object, and a queue is created in `android_d3d12.rs` |
+| Fallback | logs the import once and returns 0; the count is in the final status and the log |
 
-If the log stops at `Vulkan host failed`, the driver refused one of those
-steps and the error is the driver's own `VkResult`; there is no fallback path,
-on purpose, because a black window that retries forever is worse than a log
-line that names the failure.
+Two mechanisms keep the guest from dying silently. `android_vtable.rs` builds
+every COM/vtable through `VtableGuard`: null targets are rejected, unbound
+slots become diagnostic stubs, and the table is audited before export. The
+dispatcher also special-cases `GetProcAddress` and reports each newly resolved
+symbol, because a null IAT entry is otherwise a jump to zero with no name.
 
-## What the remaining layers take
-
-### 1. Executing the title's x86-64 code (the blocker)
-
-`victory-loader` maps the title's PE image and runs its code as native x86-64
-inside the process (see `crates/victory-loader/src/lib.rs`). That is not
-portable: an ARM64 phone cannot execute those instructions, and writing a
-translator from scratch is a decade of instruction coverage, not a milestone.
-
-What is realistic is borrowing one, in the shape the PS4-on-Android ports
-already use: **FEXCore**, the x86-64→ARM64 JIT at the heart of FEX-Emu (MIT),
-built with its Linux frontend patched out (`BUILD_FEXCORE_ONLY`) and an
-emulator's own HLE standing in for the guest's operating system. Those ports run
-in an ordinary Android app — no rootfs, no Wine, no Box64 — which is this
-project's shape exactly, with an Xbox guest instead of a PlayStation one.
-
-What that costs, and what this port has to provide:
-
-- **Guest address space**: FEXCore translates from guest addresses and needs to
-  own the layout; the loader's PE mapping has to be laid out where it expects.
-- **Entry thunks**: guest code pointers must go through the translator rather
-  than a direct jump, and indirect calls have to be redirected the same way.
-- **Host trampolines**: the title's imports resolve to native ARM64 stubs that
-  call `victory-hle` — the same export table Xenia uses, arrived at from the
-  other side.
-- **TLS and exceptions**: the console's FS base and its SEH-style unwinding are
-  the host's to emulate, not the translator's.
-- **4 KiB pages.** FEXCore requires them. The S25 Ultra here runs a 4 KiB
-  kernel (`6.6.127-android15-…-4k`, `getconf PAGE_SIZE` = 4096); a 16 KiB-page
-  device cannot use this path at all, and the port should say so plainly.
-- **A code cache on disk**: FEX's cache is what stops the title re-translating
-  everything on each launch (~130 MB in those ports).
-
-None of that touches the work below: formats, the HLE surface, the Vulkan
-backend and the loader's PE mapping are all translator-independent, which is
-what makes the CPU layer a known quantity rather than a rewrite.
-
-The alternative — running the title on a translation layer off-device and
-streaming frames to the phone — keeps the desktop pipeline intact and turns
-Android into a thin client, but it is a different product.
-
-### 2. A Vulkan backend for `victory-gpu`
-
-`victory-gpu` implements the console's D3D12.X objects (`device`, `list`,
-`resource`, `descriptor`, `pipeline`, `root`, `fence`, `queue`, …) and performs
-them with host D3D12, which is why every one of those modules is `cfg(windows)`.
-A Vulkan backend is the same object model with a different executor:
-
-- `resource`/`descriptor`: heaps and descriptor tables become
-  `VkDeviceMemory` allocations and descriptor sets with update-after-bind.
-  `vulkan::reflect` reads a translated module's bindings back out of its
-  SPIR-V, `vulkan::descriptor` turns them into set layouts and pipeline
-  layouts, and `vulkan::image` is the first resource: a staging upload, the two
-  barriers and a sampler. What is left is the heap as the title sees it (a
-  table of 2^n slots), which maps onto one update-after-bind set per heap, and
-  the resource states the title's own command stream will ask for.
-- `list`/`queue`: command lists become `VkCommandBuffer`s; the console's
-  put-pointer protocol is already abstracted in `list.rs`.
-- `pipeline`: pipelines come from the SPIR-V that `victory-shader` already
-  emits as DXIL. That conversion is `victory-dxil` (Valve's `dxil-spirv`, built
-  from C++ into the APK and driven in-process), and it works on the phone
-  today; see "DXIL to SPIR-V" below for what it took. What is left is the
-  batch path: `victory translate` writes the emitted DXIL into the run's shader
-  cache, and nothing yet feeds those containers back through the converter.
-- barriers and render passes: a tile-based Adreno wants `LOAD_OP_CLEAR`/`DONT_CARE`
-  where a desktop card would reload; the existing `host/` side already separates
-  the console's states from the host's, which is where this belongs.
-
-### 3. An Android host for `victory-hle`
-
-The modules in `victory-hle` implement the Xbox system API on top of Windows:
-threads, TLS, files, audio (`XAudio` on WASAPI), GameInput on XInput, and the
-D3D12.X entry points themselves. Each needs an Android equivalent — `pthread`/
-futex for threads, AAudio or OpenSL ES for audio, Android input events for
-GameInput — but none of them can be tested before layer 1 runs code.
+What is **not** implemented is the graphics surface: the D3D12.X objects are
+metadata and stubs, not a live device. `android_d3d12.rs` has the shape of the
+bridge — device, queue, descriptor heap, fence and committed buffer handles,
+with an optional `vulkan::Executor` attached — but the dispatcher currently
+only creates a queue and returns the generic guarded object. No
+`CreateCommittedResource`, PSO, descriptor write or command list from the guest
+reaches Vulkan yet. A few startup probes are also specific to the test title:
+the `G:` device singleton and `fiDeviceLocal` header are read at fixed guest
+addresses in `android_dispatch.rs`, and are marked as such there.
 
 ## DXIL to SPIR-V
 
@@ -332,8 +301,8 @@ quarter-point `(144, 21, 171)`, corner `(8, 1, 10)`.
 
 ### On this title's own shaders
 
-The dump at hand is the Xbox build. Every `DXIL` part in `GTAVI.exe` carries the
-Xbox program header, an `XDAT` table, an `XBCH` blob, and where the bitcode
+The dump at hand is the Xbox build. Every `DXIL` part in the executable carries
+the Xbox program header, an `XDAT` table, an `XBCH` blob, and where the bitcode
 would be the four bytes `NOBC`: the bitcode is stripped and only the native GCN
 program is left. That does not block the pipeline — `victory translate` emits
 DXIL from the native code, and `victory-dxil` converts that — it only means the
@@ -346,10 +315,11 @@ cargo run --release -p victory -- translate 'D:\GTA6\GTAVI.exe' --list
 ```
 
 Of the twelve programs in that image, eleven are pixel shaders that read
-`SV_Position` and one `float4` varying and write one colour, binding no
-resources: they are the engine's render-target clear and copy shaders. Win32
-got 12 emitted, 0 validated (validation needs `dxil.dll` and D3D12) and all
-twelve then translated to SPIR-V.
+`SV_Position` and one `float4` varying and write one to four `float4` colours,
+binding no resources: they are the engine's render-target clear and copy
+shaders. Win32 got 12 emitted, 0 validated (validation needs `dxil.dll` and
+D3D12) and all twelve then translated to SPIR-V. The twelfth program is the
+vertex stage, and its shape is different — see below.
 
 Drop a container into the app's own directory and the host draws with it:
 
@@ -358,20 +328,22 @@ adb shell run-as com.victory.android mkdir -p files/victory/shaders
 adb shell "run-as com.victory.android sh -c 'cat > files/victory/shaders/title.dxil'" < clear.dxil
 ```
 
-`apps/victory-android/src/title.rs` takes the first container there whose
-interface it can feed — a pixel stage, one `float4` colour at location 0, no
-bound resources, and at most one `float4` varying at location 1 — translates it
-on the phone and builds the pipeline around it. The vertex stage is the host's
-scaffolding: the same full-screen triangle, handing the frame's tint over as the
-`flat` varying the title's shader writes out. That is what the title's own
-vertex stage does for these shaders, and it is why the frame is a flat fill of
-the clear colour rather than a triangle: the shader is doing its job.
+`apps/victory-android/src/title.rs` takes the first pixel container whose
+interface it can feed — a pixel stage, one `float4` colour at location 0 (up to
+four for the multi-target clear), no bound resources, and at most one `float4`
+varying at location 1 — and the first vertex container that reads its vertices
+from a `Buffer` SRV. Both translate on the phone.
 
-Anything else — a shader that binds textures, a mesh shader, a four-target
-clear — is reported and skipped, and the host falls back to the shader it ships
-with. Making those work is pipeline state, not translation: descriptors and
-attachment counts come from the pipeline the title created, which is the
-`victory-gpu` side of the port.
+When both are present, the fill is drawn with the title's **vertex and pixel**
+stages together: the vertex stage runs the title's own fetch from a uniform
+texel buffer fed with synthetic vertices, and the pixel stage writes the
+frame's clear colour. Without a title vertex container, the host's full-screen
+triangle feeds the pixel stage instead. The multi-target clear still uses the
+host vertex stage; its pixel stage and four attachments are the title's.
+
+Anything else — a shader that binds textures, a mesh shader — is reported and
+skipped, and the host falls back to the shader it ships with. Making those work
+is pipeline state and resource binding, not translation.
 
 ### Descriptors, and the first texture
 
@@ -407,12 +379,9 @@ V/victory: victory_android: Vulkan host ready width=3120 height=1440
 V/victory: victory_android::render: presenting frames=603 fps=60.2 extent=3120x1440 queue=0
 ```
 
-The screenshot at that point is the title's shader filling the screen in its
-clear colour with a grid of tiles over it, sampled through the descriptor set
-the reflection built — image, sampler, barrier and set write all taken by the
-driver in one frame. If a driver refuses any of it, the host logs
-`the textured draw is off` and draws the title's clear alone: the frame is
-never held hostage by the scaffolding.
+If a driver refuses any of it, the host logs `the textured draw is off` and
+draws the title's clear alone: the frame is never held hostage by the
+scaffolding.
 
 ### Pipeline state, from a description
 
@@ -444,17 +413,14 @@ tile colour is `(156, 136, 93)` — 60% of the tile's `(242, 174, 11)` over 40% 
 the title's `(26, 79, 217)` fill to within a unit per channel. An unblended
 pipeline would have written the raw texel.
 
-What `State` cannot express yet is vertex input, and reading the one vertex
-program in this image says what that actually means here: it declares **no**
-input variables at all. Its inputs are `gl_VertexIndex`, `gl_InstanceIndex` and
+What `State` cannot express yet is vertex input attributes. This title's vertex
+program declares none: its inputs are `gl_VertexIndex`, `gl_InstanceIndex` and
 `gl_BaseVertex`, and its vertices arrive through a `Buffer` SRV — an
 `OpTypeImage` with `Dim = Buffer`, which Vulkan binds as a *uniform texel
-buffer*, not an image. So the title's vertex stage is not input-assembly at all:
-it fetches its own vertices from a typed buffer, which is why the reflection now
-distinguishes [`Kind::SampledTexelBuffer`] from a 2D image (`Dim = Buffer` versus
-`Dim = 2D`) and `vulkan::image::Texels` can hold and bind one. A PSO's
-attribute descriptions matter for a title that uses them; this one does not, and
-the descriptor kind was the real gap.
+buffer*, not an image. That is why reflection distinguishes
+[`Kind::SampledTexelBuffer`] from a 2D image (`Dim = Buffer` versus `Dim = 2D`)
+and `vulkan::image::Texels` can hold and bind one. A title that uses real
+vertex attributes still needs the attribute path; this one does not.
 
 ### The title's own multi-target clear
 
@@ -473,12 +439,6 @@ the title's multi-target clear has a pass colours=4 format=R8G8B8A8_UNORM extent
 presenting frames=306 fps=61.1 extent=3120x1440 queue=0
 ```
 
-The screenshot shows the fill colour with a brighter patch where the multi-target
-pass's output is sampled, and none of the host's generated tiles: the texture the
-overlay samples is now the title's own render output, so what is on screen came
-through a four-attachment pass, a barrier into the sampling layout and a
-descriptor write.
-
 One thing a phone taught here: the first attempt crashed inside
 `vkCmdPipelineBarrier` in the Adreno driver. The barriers were fine; they were
 being recorded **before** `vkBeginCommandBuffer`, because the offscreen pass had
@@ -486,6 +446,43 @@ been wired in ahead of the function that begins recording. A driver that reads
 barriers from a command buffer that is not recording faults on a null, which is
 what the tombstone's `fault addr 0xbc` in `qglinternal::vkCmdPipelineBarrier`
 was saying.
+
+## What the remaining work takes
+
+### 1. Finishing the startup surface
+
+The guest reaches `WinMain`, then works through the title's own startup: the
+`G:` file device, a device virtual table, and path probes. The latest changes
+on this edge are a case-insensitive virtual file system, `CreateFile2` /
+`FindFirstFileExW`, `GetFileAttributesW`, `strcspn`/`strspn`, and binding the
+null `G:` vtable to an adjacent initialised Win32 `fiDeviceLocal` header. The
+fault dump (64-byte context at the fault site) is what makes the next one
+tractable. This is title-specific reverse engineering at the import/vtable
+boundary, not a missing CPU feature.
+
+### 2. A live `D3D12.X` bridge
+
+`android_d3d12.rs` is the right shape but not yet the path. The dispatcher
+returns a guarded COM object for `D3D12CreateDevice*` and creates a queue; the
+guest's `CreateCommittedResource`, descriptor heap, PSO, root signature, fence,
+command allocator, command list and `ExecuteCommandLists` calls still have to
+land on `vulkan::Executor` and beat against the same `VtableGuard` rules. That
+is the largest single piece between "the title runs" and "the title draws".
+
+### 3. Command lists and descriptor heaps
+
+`victory-gpu::list`'s put-pointer protocol has to land on `VkCommandBuffer`, and
+each console heap has to become one update-after-bind descriptor set addressed
+by the 2^n-slot index its shaders use. Resource states and barriers then come
+from the title's own stream instead of the host's two passes. Without this the
+Vulkan backend can draw a host plan, but cannot execute a recorded frame.
+
+### 4. The rest of the platform
+
+Audio (`XAudio2` creation is a stub, no mixer), networking, archives at scale,
+guest SEH unwinding, real queries/timing on the GPU, and input from the
+launcher's virtual gamepad into GameInput. None of them is a blocker for the
+first frame; all of them are blockers for a playable title.
 
 ## Snapdragon 8 Elite (Adreno 830) notes
 
@@ -502,7 +499,8 @@ was saying.
 - **16 KB pages.** Android 15 devices can use 16 KB pages; the linker flags in
   `.cargo/config.toml` and the check in the build script keep the library
   loadable, and `android:extractNativeLibs="false"` keeps it mapped from the
-  APK rather than copied.
+  APK rather than copied. FEXCore still needs the **kernel** page size to be
+  4 KiB; the ELF alignment and the guest page size are separate constraints.
 - **Thermals and pacing.** `FIFO` present (what the host asks for) keeps the
   app at the panel rate with the fewest frames in flight; three swap chain
   images is the ceiling, because every extra image is memory the title cannot
@@ -514,8 +512,9 @@ was saying.
 ## Where to plug the next layer in
 
 `apps/victory-android/src/render.rs` owns the device, the swap chain, the
-pipeline and the frame loop. A backend replaces `record`'s clear-plus-triangle
-with the console's command stream; `shader.rs`'s `compile` already translates
-DXIL with `victory-dxil` and only has to be pointed at the title's own
-programs; `boot.rs`'s `report_layers` line should shrink as each layer lands.
-Nothing in the portable crates has to change to get there.
+pipeline and the frame loop. `apps/victory-android/src/guest.rs` owns the
+session and the HLE callback. `crates/victory-hle/src/android_dispatch.rs` is
+the import surface; `android_d3d12.rs` is the bridge that has to become a live
+device; `crates/victory-guest` is the FEXCore/PE side. `boot.rs`'s
+`report_layers` line should shrink as each layer lands. Nothing in the portable
+crates has to change to get there.

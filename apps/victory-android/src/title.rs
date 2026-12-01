@@ -1,10 +1,11 @@
 //! Shaders from the title itself.
 //!
 //! A container copied into `<files>/victory/shaders` is a DXIL program the host
-//! can translate and draw with, which is the closest thing to the title's own
-//! graphics this port can reach before x86-64 execution exists: the machine
-//! code is the title's, the translation is the title's, and the only thing the
-//! host supplies is a full-screen vertex stage and a 2D attachment.
+//! can translate and draw with: the machine code is the title's, the
+//! translation is the title's, and the only thing the host supplies is a
+//! full-screen vertex stage (or the title's own, when its container is present)
+//! and a 2D attachment. This is how the title's shaders reach the phone before
+//! its own command stream does.
 //!
 //! The rule for taking one is deliberately narrow, and it is what this title's
 //! image offers: every pixel shader in it takes `SV_Position`, one `float4`
