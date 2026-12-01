@@ -153,6 +153,20 @@ const FACE_CY: f32 = 365.0;
 const FACE_SPREAD: f32 = 68.0;
 const FACE_R: f32 = 30.0;
 
+/// Returns `true` when the user taps the top-right `EXIT` pill to return to the launcher.
+pub fn hit_exit_button(motion: &MotionEvent<'_>, width: f32, height: f32) -> bool {
+    if !matches!(motion.action(), MotionAction::Up | MotionAction::PointerUp) {
+        return false;
+    }
+    let idx = motion.pointer_index();
+    let Some(ptr) = motion.pointers().nth(idx) else {
+        return false;
+    };
+    let px = (ptr.x() / width.max(1.0)).clamp(0.0, 1.0) * HUD_W as f32;
+    let py = (ptr.y() / height.max(1.0)).clamp(0.0, 1.0) * HUD_H as f32;
+    (1140.0..=1268.0).contains(&px) && (8.0..=64.0).contains(&py)
+}
+
 fn apply_touch_point(state: &mut GamepadState, nx: f32, ny: f32) {
     let px = nx * HUD_W as f32;
     let py = ny * HUD_H as f32;
@@ -253,7 +267,7 @@ pub fn render_hud_rgba(state: &GamepadState, stats: &MachineStats, out: &mut [u8
         "{:.0} FPS  |  {:.1}ms  |  {}  |  {}",
         stats.fps, stats.frame_ms, stats.driver_tag, stats.guest_status
     );
-    let pill_w = ((status.len() as i32) * 11 + 36).clamp(240, w - 48);
+    let pill_w = ((status.len() as i32) * 11 + 36).clamp(240, w - 180);
     draw_rounded_box(
         out,
         w,
@@ -267,6 +281,21 @@ pub fn render_hud_rgba(state: &GamepadState, stats: &MachineStats, out: &mut [u8
         [255, 255, 255, 42],
     );
     draw_text(out, w, h, 42, 28, &status, 2, [226, 234, 246, 235]);
+
+    // 1b. Top-right "EXIT" pill (returns cleanly to LauncherActivity)
+    draw_rounded_box(
+        out,
+        w,
+        h,
+        1152.0,
+        18.0,
+        104.0,
+        34.0,
+        17.0,
+        [45, 16, 22, 185],
+        [248, 113, 113, 150],
+    );
+    draw_text(out, w, h, 1180, 28, "EXIT", 2, [254, 226, 226, 240]);
 
     // 2. Shoulder pills (LT, LB, RB, RT)
     let shoulders = [

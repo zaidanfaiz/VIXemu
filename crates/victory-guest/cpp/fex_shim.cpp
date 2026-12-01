@@ -118,6 +118,10 @@ VixemuFexHandle* vixemu_fex_create(uint32_t page_size, int32_t multiblock, const
     }
 
     FEXCore::Config::Initialize();
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, h->multiblock ? "1" : "0");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
 
     FEXCore::HostFeatures features{};
     features.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Linux;
@@ -262,8 +266,12 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
         uint64_t grip = g_active_ctx ? g_active_ctx->rip : 0;
         uint64_t grsp = g_active_ctx ? g_active_ctx->rsp : 0;
         uint32_t insn = 0;
-        uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0, x28 = 0, lr = 0, sp = 0;
-        const char* lr_sym = "unknown";
+        uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0, x8 = 0, x28 = 0, lr = 0, sp = 0;
+        uint64_t pc_off = (dli.dli_fbase && pc >= reinterpret_cast<uintptr_t>(dli.dli_fbase))
+            ? (pc - reinterpret_cast<uintptr_t>(dli.dli_fbase)) : 0;
+        const char* pc_dso = dli.dli_fname ? dli.dli_fname : "anon";
+        uint64_t lr_off = 0;
+        const char* lr_dso = "anon";
 #if defined(__aarch64__)
         if (uctx != nullptr) {
             const auto& mc = reinterpret_cast<ucontext_t*>(uctx)->uc_mcontext;
@@ -271,6 +279,7 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
             x1 = static_cast<uint64_t>(mc.regs[1]);
             x2 = static_cast<uint64_t>(mc.regs[2]);
             x3 = static_cast<uint64_t>(mc.regs[3]);
+            x8 = static_cast<uint64_t>(mc.regs[8]);
             x28 = static_cast<uint64_t>(mc.regs[28]);
             lr = static_cast<uint64_t>(mc.regs[30]);
             sp = static_cast<uint64_t>(mc.sp);
@@ -278,30 +287,35 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
                 insn = *reinterpret_cast<const uint32_t*>(pc);
             }
             Dl_info lr_dli{};
-            if (lr && dladdr(reinterpret_cast<void*>(lr), &lr_dli) && lr_dli.dli_sname) {
-                lr_sym = lr_dli.dli_sname;
+            if (lr && dladdr(reinterpret_cast<void*>(lr), &lr_dli)) {
+                if (lr_dli.dli_fname) lr_dso = lr_dli.dli_fname;
+                if (lr_dli.dli_fbase && lr >= reinterpret_cast<uintptr_t>(lr_dli.dli_fbase)) {
+                    lr_off = lr - reinterpret_cast<uintptr_t>(lr_dli.dli_fbase);
+                }
             }
         }
 #endif
         char buf[1024];
         int n = snprintf(buf, sizeof(buf),
-            "[GUEST FAULT] sig=%d pc=0x%llx insn=0x%08x addr=0x%llx guest_rip=0x%llx guest_rsp=0x%llx sym=%s\n"
-            "[GUEST REGS] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x28=0x%llx sp=0x%llx lr=0x%llx (%s)\n",
+            "[GUEST FAULT] sig=%d pc=0x%llx (%s+0x%llx) insn=0x%08x addr=0x%llx guest_rip=0x%llx guest_rsp=0x%llx\n"
+            "[GUEST REGS] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x8=0x%llx x28=0x%llx sp=0x%llx lr=%s+0x%llx\n",
             sig,
             static_cast<unsigned long long>(pc),
+            pc_dso,
+            static_cast<unsigned long long>(pc_off),
             insn,
             static_cast<unsigned long long>(addr),
             static_cast<unsigned long long>(grip),
             static_cast<unsigned long long>(grsp),
-            sym,
             static_cast<unsigned long long>(x0),
             static_cast<unsigned long long>(x1),
             static_cast<unsigned long long>(x2),
             static_cast<unsigned long long>(x3),
+            static_cast<unsigned long long>(x8),
             static_cast<unsigned long long>(x28),
             static_cast<unsigned long long>(sp),
-            static_cast<unsigned long long>(lr),
-            lr_sym);
+            lr_dso,
+            static_cast<unsigned long long>(lr_off));
         if (n > 0) {
             int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (fd >= 0) {

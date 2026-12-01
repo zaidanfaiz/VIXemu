@@ -219,14 +219,25 @@ impl Host {
             })
             .unwrap_or((1.0, 1.0));
         let mut changed = false;
+        let mut should_exit = false;
         while events.next(|event| match event {
             InputEvent::MotionEvent(motion) => {
+                if gamepad::hit_exit_button(&motion, w, h) {
+                    should_exit = true;
+                    return InputStatus::Handled;
+                }
                 if self.gamepad.on_motion(&motion, w, h) {
                     changed = true;
                 }
                 InputStatus::Handled
             }
             InputEvent::KeyEvent(key) => {
+                if key.key_code() == android_activity::input::Keycode::Back {
+                    if key.action() == android_activity::input::KeyAction::Up {
+                        should_exit = true;
+                    }
+                    return InputStatus::Unhandled;
+                }
                 if self.gamepad.on_key(&key) {
                     changed = true;
                 }
@@ -234,6 +245,11 @@ impl Host {
             }
             _ => InputStatus::Unhandled,
         }) {}
+        if should_exit {
+            boot::log_line("[HOST] Returning to launcher");
+            self.running = false;
+            return;
+        }
         if changed
             && let Some(renderer) = self.renderer.as_mut()
         {
