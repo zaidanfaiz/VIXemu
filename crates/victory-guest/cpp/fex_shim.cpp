@@ -204,6 +204,13 @@ int32_t vixemu_fex_run_with_hle(
     state.gs_idx = (5 << 3) | 3;
     state.mxcsr = 0x1F80;
 
+    // FEXCore's ARM64 JIT pushes/pops return predictions via `callret_sp` (x25)
+    // on every x86 CALL/RET (`stp x21, x0, [x25, #-16]!`). Provide a dedicated
+    // 128 KiB per-thread call-return stack so CALL instructions never fault at 0x0 - 16.
+    auto callret_stack = std::make_unique<uint8_t[]>(128 * 1024);
+    uintptr_t callret_top = reinterpret_cast<uintptr_t>(callret_stack.get()) + (128 * 1024);
+    state.callret_sp = static_cast<uint64_t>(callret_top & ~15ULL);
+
     auto* thread = handle->ctx->CreateThread(&state);
     if (thread == nullptr) {
         return VIXEMU_EXIT_FAULT;
