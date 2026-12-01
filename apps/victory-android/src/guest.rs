@@ -28,6 +28,9 @@ static POST_GI_TRACE: AtomicU32 = AtomicU32::new(0);
 /// Conversions traced after startup, so the path's source bytes are visible
 /// without turning every `MultiByteToWideChar` into a log line.
 static CONV_TRACE: AtomicU32 = AtomicU32::new(160);
+/// String-producing calls traced after startup, so what the guest's own
+/// strings contain can be compared with what our formatters wrote.
+static STR_TRACE: AtomicU32 = AtomicU32::new(200);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SEEN_WINMAIN: std::sync::OnceLock<Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
 
@@ -338,13 +341,38 @@ fn dispatch_hle_and_spawn_threads(
                     | "FindFirstFileW"
                     | "FindFirstFileExW"
             );
-        if hle.call_count <= 64 || first_unimpl || first_winmain || traced || path_api || heartbeat || (is_milestone && hle.call_count <= 200_000) {
+        let str_api = matches!(
+            entry.symbol.as_str(),
+            "__stdio_common_vsprintf"
+                | "__stdio_common_vsprintf_s"
+                | "__stdio_common_vsnprintf_s"
+                | "__stdio_common_vswprintf"
+                | "__stdio_common_vswprintf_s"
+                | "GetModuleFileNameA"
+                | "GetModuleFileNameW"
+                | "GetUserDefaultGeoName"
+                | "GetCommandLineA"
+                | "GetCommandLineW"
+                | "_get_narrow_winmain_command_line"
+                | "_get_wide_winmain_command_line"
+                | "__p___argv"
+                | "__p___wargv"
+        );
+        let str_trace = str_api
+            && hle.call_count > 36_000
+            && STR_TRACE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+                .is_ok();
+        let noted = path_api || str_trace;
+        if hle.call_count <= 64 || first_unimpl || first_winmain || traced || noted || heartbeat || (is_milestone && hle.call_count <= 200_000) {
             let tag = if is_unimpl {
                 "UNIMPL"
             } else if is_milestone && hle.call_count > 64 {
                 "MILESTONE"
             } else if path_api {
                 "PATH"
+            } else if str_trace {
+                "STR"
             } else if traced && hle.call_count > 64 {
                 "TRACE"
             } else if first_winmain {
@@ -359,9 +387,17 @@ fn dispatch_hle_and_spawn_threads(
             {
                 let s1 = hle.read_cstr_pub(args.rcx, 64);
                 let s2 = hle.read_cstr_pub(args.rdx, 64);
-                format!(" s1={s1:?} s2={s2:?} n={}", args.r8)
-            } else if path_api {
-                format!(" {}", hle.path_note)
+                let hex = hle.hex_bytes_pub(args.rcx, 48);
+                format!(" s1={s1:?} s2={s2:?} n={} s1hex={hex}", args.r8)
+            } else if noted {
+                let stack = hle.hex_window_pub(cpu.rsp, 0, 128);
+                let chain = hle.stack_chain(cpu.rsp, 16);
+                format!(
+                    " rip={} rsp={:#x} chain={chain} {} stack={stack}",
+                    hle.addr_label(cpu.rip),
+                    cpu.rsp,
+                    hle.path_note
+                )
             } else if entry.symbol == "QueryApiImpl" && args.rcx != 0 {
                 let mut g = [0u8; 16];
                 if hle.vm.read_bytes(args.rcx, &mut g).is_ok() {
@@ -540,6 +576,7 @@ fn run_guest_main(
         }
     };
     hle.image_base = mapped.base;
+    hle.image_size = mapped.size;
 
     let pages = ((mapped.import_slots.len() as u64 * 16) / 4096 + 1).max(1);
     let mut tramps = match TrampolineTable::new(&mut hle.vm, pages) {
@@ -655,6 +692,31 @@ fn run_guest_main(
                         append_log(log_path, &format!("[DUMP] {tag}@{va:#x}: {hex}"));
                     }
                 };
+                let label = |va: u64| hle.addr_label(va);
+                append_log(
+                    log_path,
+                    &format!(
+                        "[FAULTREGS] rip={} rsp={:#x} rax={} rbx={} rcx={} rdx={} rsi={} rdi={} rbp={} r8={} r9={} r10={} r11={} r12={} r13={} r14={} r15={} chain={}",
+                        label(ctx.rip),
+                        ctx.rsp,
+                        hle.addr_label(ctx.rax),
+                        hle.addr_label(ctx.rbx),
+                        hle.addr_label(ctx.rcx),
+                        hle.addr_label(ctx.rdx),
+                        hle.addr_label(ctx.rsi),
+                        hle.addr_label(ctx.rdi),
+                        hle.addr_label(ctx.rbp),
+                        hle.addr_label(ctx.r8),
+                        hle.addr_label(ctx.r9),
+                        hle.addr_label(ctx.r10),
+                        hle.addr_label(ctx.r11),
+                        hle.addr_label(ctx.r12),
+                        hle.addr_label(ctx.r13),
+                        hle.addr_label(ctx.r14),
+                        hle.addr_label(ctx.r15),
+                        hle.stack_chain(ctx.rsp, 24),
+                    ),
+                );
                 if let Ok(ret_va) = hle.vm.read_u64(ctx.rsp.saturating_sub(8)) {
                     dump_va("ret_m8", ret_va);
                 }

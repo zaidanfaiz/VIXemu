@@ -83,6 +83,9 @@ pub struct HleDispatcher {
     pub cs_locks: Arc<CriticalSectionTable>,
     pub d3d12: D3d12DeviceBridge,
     pub image_base: u64,
+    /// Mapped size of the title's image, so a guest address can be printed as an
+    /// RVA that is usable against the PE on disk.
+    pub image_size: u64,
     pub main_tid: u32,
     pub call_count: u64,
     pub unimplemented_calls: u64,
@@ -127,6 +130,7 @@ impl HleDispatcher {
             d3d12: D3d12DeviceBridge::new(gpu_budget)
                 .expect("D3D12.X vtable initialization must succeed"),
             image_base: 0,
+            image_size: 0,
             main_tid: 1,
             call_count: 0,
             unimplemented_calls: 0,
@@ -225,6 +229,75 @@ impl HleDispatcher {
         out
     }
 
+    /// A window of guest memory in hex, with `|` marking where `va` starts.
+    /// The bytes around a string are what say whether it was ever written.
+    fn hex_window(&self, va: u64, before: usize, after: usize) -> String {
+        let mut out = String::with_capacity((before + after) * 2 + 1);
+        let start = va.saturating_sub(before as u64);
+        for i in 0..(before + after) {
+            if i == before {
+                out.push('|');
+            }
+            let mut b = [0u8; 1];
+            if self.vm.read_bytes(start + i as u64, &mut b).is_ok() {
+                out.push_str(&format!("{:02x}", b[0]));
+            } else {
+                out.push_str("--");
+            }
+        }
+        out
+    }
+
+    /// Hex of guest bytes for the guest session's own trace lines.
+    pub fn hex_bytes_pub(&self, va: u64, len: usize) -> String {
+        self.hex_bytes(va, len)
+    }
+
+    /// Window dump for the guest session's own trace lines.
+    pub fn hex_window_pub(&self, va: u64, before: usize, after: usize) -> String {
+        self.hex_window(va, before, after)
+    }
+
+    /// `rva+0xΓÇª` when `va` falls inside the title's image, otherwise the raw
+    /// address. An RVA can be disassembled against the PE without guessing the
+    /// base.
+    pub fn addr_label(&self, va: u64) -> String {
+        if self.image_size != 0
+            && va >= self.image_base
+            && va < self.image_base.saturating_add(self.image_size)
+        {
+            format!("rva+{:#x}", va - self.image_base)
+        } else {
+            format!("{va:#x}")
+        }
+    }
+
+    /// Labels every qword from `rsp` upwards, so a stack walk shows which code
+    /// called the string producer that filled the buffer.
+    pub fn stack_chain(&self, rsp: u64, words: usize) -> String {
+        let mut out = String::new();
+        for i in 0..words {
+            let Ok(word) = self.vm.read_u64(rsp + (i as u64) * 8) else {
+                break;
+            };
+            if i != 0 {
+                out.push(',');
+            }
+            out.push_str(&self.addr_label(word));
+        }
+        out
+    }
+
+    /// Records what a string-producing call wrote and the memory around it.
+    fn note_string(&mut self, api: &str, dst: u64, text: &str, extra: &str) {
+        if dst == 0 {
+            self.path_note = format!("api={api} dst=0 str={text:?}{extra}");
+            return;
+        }
+        let win = self.hex_window(dst, 32, 96);
+        self.path_note = format!("api={api} dst={dst:#x} str={text:?}{extra} win={win}");
+    }
+
     /// Records what one path-taking call actually received: the raw bytes, the
     /// text they decode to, and the host path (or the error) the mount produced.
     fn note_path(
@@ -244,8 +317,10 @@ impl HleDispatcher {
             Ok(path) => path.display().to_string(),
             Err(error) => format!("<{error}>"),
         };
-        self.path_note =
-            format!("api={api} va={va:#x} wide={wide} hex={raw} str={text:?} host={host}");
+        let win = self.hex_window(va, 64, 96);
+        self.path_note = format!(
+            "api={api} va={va:#x} wide={wide} hex={raw} str={text:?} host={host} win={win}"
+        );
     }
 
     fn write_find_data_w(&mut self, dst_va: u64, name: &str, is_dir: bool, size: u64) {
@@ -647,12 +722,19 @@ impl HleDispatcher {
                         .collect();
                     self.cmdline_w_va = self.alloc_guest_bytes(&utf16);
                 }
+                let text = self
+                    .vm
+                    .read_utf16_z(self.cmdline_w_va, 512)
+                    .unwrap_or_default();
+                self.note_string(symbol, self.cmdline_w_va, &text, "");
                 HleOutcome::Return(self.cmdline_w_va)
             }
             "GetCommandLineA" => {
                 if self.cmdline_a_va == 0 {
                     self.cmdline_a_va = self.alloc_guest_bytes(b"D:\\game.exe\0");
                 }
+                let text = self.read_cstr(self.cmdline_a_va, 512);
+                self.note_string(symbol, self.cmdline_a_va, &text, "");
                 HleOutcome::Return(self.cmdline_a_va)
             }
             "GetEnvironmentStringsW" => {
@@ -1132,19 +1214,17 @@ impl HleDispatcher {
                 };
                 let mut raw = vec![0u8; preview];
                 let raw_ok = preview > 0 && self.vm.read_bytes(src_va, &mut raw).is_ok();
+                let flag = if !raw_ok {
+                    "?"
+                } else if std::str::from_utf8(&raw).is_ok() {
+                    "ok"
+                } else {
+                    "bad"
+                };
+                let win = self.hex_window(src_va, 32, 96);
                 self.path_note = format!(
-                    "api=MultiByteToWideChar cp={} cb={} src={:#x} utf8={} hex={}",
-                    args.rcx,
-                    cb_mb,
-                    src_va,
-                    if !raw_ok {
-                        "?"
-                    } else if std::str::from_utf8(&raw).is_ok() {
-                        "ok"
-                    } else {
-                        "bad"
-                    },
-                    self.hex_bytes(src_va, preview),
+                    "api=MultiByteToWideChar cp={} cb={} src={:#x} utf8={flag} win={win}",
+                    args.rcx, cb_mb, src_va,
                 );
                 let input_str = if cb_mb < 0 {
                     let mut s = self.read_cstr(src_va, 65536);
@@ -1184,12 +1264,15 @@ impl HleDispatcher {
                 if src_va == 0 || cch_wc == 0 {
                     return HleOutcome::Return(0);
                 }
+                let hex_units = self.hex_units(src_va, 40);
+                let win = self.hex_window(src_va, 32, 96);
                 self.path_note = format!(
-                    "api=WideCharToMultiByte cp={} cch={} src={:#x} hex={}",
+                    "api=WideCharToMultiByte cp={} cch={} src={:#x} hex={} win={}",
                     args.rcx,
                     cch_wc,
                     src_va,
-                    self.hex_units(src_va, 40)
+                    hex_units,
+                    win
                 );
                 let input_str = if cch_wc < 0 {
                     let mut s = self.vm.read_utf16_z(src_va, 65536).unwrap_or_default();
@@ -1229,6 +1312,7 @@ impl HleDispatcher {
                 let fmt = self.read_cstr(fmt_va, 4096);
                 let formatted = self.format_win64_printf(&fmt, arglist, false);
                 let bytes = formatted.as_bytes();
+                self.note_string(symbol, dst, &formatted, &format!(" fmt={fmt:?} cap={cap}"));
                 if dst != 0 && cap > 0 {
                     let n = bytes.len().min(cap.saturating_sub(1));
                     let mut out = Vec::with_capacity(n + 1);
@@ -1246,6 +1330,7 @@ impl HleDispatcher {
                 let fmt = self.vm.read_utf16_z(fmt_va, 4096).unwrap_or_default();
                 let formatted = self.format_win64_printf(&fmt, arglist, true);
                 let units: Vec<u16> = formatted.encode_utf16().collect();
+                self.note_string(symbol, dst, &formatted, &format!(" fmt={fmt:?} cap={cap}"));
                 if dst != 0 && cap > 0 {
                     let n = units.len().min(cap.saturating_sub(1));
                     let mut out = Vec::with_capacity((n + 1) * 2);
@@ -1267,14 +1352,38 @@ impl HleDispatcher {
                 HleOutcome::Return(1)
             }
             "_get_narrow_winmain_command_line" => {
-                HleOutcome::Return(self.ensure_crt_globals() + 0x070)
+                let page = self.ensure_crt_globals();
+                let slot = page + 0x070;
+                let first = self.vm.read_u64(page + 0x040).unwrap_or(0);
+                let text = self.read_cstr(first, 256);
+                self.note_string(
+                    symbol,
+                    slot,
+                    &text,
+                    &format!(" slot={slot:#x} argv0={first:#x} argc=+0x010"),
+                );
+                HleOutcome::Return(slot)
             }
             "_get_wide_winmain_command_line" => {
-                HleOutcome::Return(self.ensure_crt_globals() + 0x078)
+                let page = self.ensure_crt_globals();
+                let slot = page + 0x078;
+                let first = self.vm.read_u64(page + 0x058).unwrap_or(0);
+                let text = self
+                    .vm
+                    .read_utf16_z(first, 256)
+                    .unwrap_or_default();
+                self.note_string(
+                    symbol,
+                    slot,
+                    &text,
+                    &format!(" slot={slot:#x} argv0={first:#x} argc=+0x010"),
+                );
+                HleOutcome::Return(slot)
             }
             "GetModuleFileNameW" => {
                 let path_str = "D:\\game_scarlett_master.exe";
                 let cap = args.r8 as usize;
+                self.note_string(symbol, args.rdx, path_str, &format!(" cap={cap}"));
                 if args.rdx != 0 && cap > 0 {
                     let units: Vec<u16> = path_str.encode_utf16().take(cap.saturating_sub(1)).collect();
                     let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
@@ -1290,6 +1399,12 @@ impl HleDispatcher {
             "GetModuleFileNameA" => {
                 let path_bytes = b"D:\\game_scarlett_master.exe";
                 let cap = args.r8 as usize;
+                self.note_string(
+                    symbol,
+                    args.rdx,
+                    "D:\\game_scarlett_master.exe",
+                    &format!(" cap={cap}"),
+                );
                 if args.rdx != 0 && cap > 0 {
                     let n = path_bytes.len().min(cap.saturating_sub(1));
                     let mut out = Vec::with_capacity(n + 1);
@@ -1319,8 +1434,32 @@ impl HleDispatcher {
             "__p__commode" => HleOutcome::Return(self.ensure_crt_globals()),
             "__p__fmode" => HleOutcome::Return(self.ensure_crt_globals() + 0x008),
             "__p___argc" => HleOutcome::Return(self.ensure_crt_globals() + 0x010),
-            "__p___argv" => HleOutcome::Return(self.ensure_crt_globals() + 0x018),
-            "__p___wargv" => HleOutcome::Return(self.ensure_crt_globals() + 0x020),
+            "__p___argv" => {
+                let page = self.ensure_crt_globals();
+                let slot = page + 0x018;
+                let argv = self.vm.read_u64(page + 0x040).unwrap_or(0);
+                let text = self.read_cstr(argv, 256);
+                self.note_string(
+                    symbol,
+                    slot,
+                    &text,
+                    &format!(" slot={slot:#x} argv0={argv:#x}"),
+                );
+                HleOutcome::Return(slot)
+            }
+            "__p___wargv" => {
+                let page = self.ensure_crt_globals();
+                let slot = page + 0x020;
+                let argv = self.vm.read_u64(page + 0x058).unwrap_or(0);
+                let text = self.vm.read_utf16_z(argv, 256).unwrap_or_default();
+                self.note_string(
+                    symbol,
+                    slot,
+                    &text,
+                    &format!(" slot={slot:#x} argv0={argv:#x}"),
+                );
+                HleOutcome::Return(slot)
+            }
             "__p__environ" => HleOutcome::Return(self.ensure_crt_globals() + 0x028),
             "__p__wenviron" => HleOutcome::Return(self.ensure_crt_globals() + 0x030),
             "_get_initial_narrow_environment" => {
@@ -2026,6 +2165,7 @@ impl HleDispatcher {
                     }
                     let _ = self.vm.write_bytes(args.rcx, &bytes);
                 }
+                self.note_string(symbol, args.rcx, "US", &format!(" cap={}", args.rdx));
                 HleOutcome::Return(3)
             }
             "GetUserDefaultLocaleName" | "GetSystemDefaultLocaleName" => {
