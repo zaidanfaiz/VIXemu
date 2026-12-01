@@ -35,12 +35,16 @@ pub mod barrier;
 pub mod command;
 pub mod descriptor;
 pub mod image;
+pub mod memory;
 pub mod pipeline;
 pub mod reflect;
+pub mod sync;
 
 pub use barrier::{D3d12State, Mapping, Tracker};
 pub use command::{CommandList, ListState, Pool};
 pub use descriptor::{Heap, Layouts};
+pub use memory::{Budget, GpuBuffer, PAGE_SIZE, RingAllocator, RingSlice};
+pub use sync::{TimelineFence, TimelineSignal, TimelineWait, submit_batch};
 pub use image::{Copy, Image, Texels};
 pub use pipeline::{
     Blend, D3d12Blend, D3d12Depth, D3d12Raster, Graphics, Raster, Stage, State, Target,
