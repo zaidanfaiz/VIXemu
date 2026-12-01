@@ -907,11 +907,41 @@ public class LauncherActivity extends Activity {
                 sb.append("reason=").append(info.getReason())
                   .append(" status/sig=").append(info.getStatus())
                   .append(" desc=").append(info.getDescription()).append("\n");
+                if (info.getReason() != 5) continue;
                 try (InputStream trace = info.getTraceInputStream()) {
                     if (trace != null) {
+                        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
                         byte[] buf = new byte[16384];
-                        int n = trace.read(buf);
-                        if (n > 0) sb.append(new String(buf, 0, n, StandardCharsets.UTF_8)).append("\n");
+                        int n;
+                        while ((n = trace.read(buf)) > 0 && baos.size() < 512 * 1024) baos.write(buf, 0, n);
+                        byte[] raw = baos.toByteArray();
+                        StringBuilder run = new StringBuilder();
+                        List<String> strs = new ArrayList<>();
+                        for (byte b : raw) {
+                            int c = b & 0xFF;
+                            if (c >= 32 && c <= 126) {
+                                run.append((char) c);
+                            } else {
+                                if (run.length() >= 5) strs.add(run.toString());
+                                run.setLength(0);
+                            }
+                        }
+                        if (run.length() >= 5) strs.add(run.toString());
+                        int printed = 0;
+                        for (int idx = 0; idx < strs.size() && printed < 120; idx++) {
+                            String s = strs.get(idx);
+                            if (s.contains("victory_android") || s.contains("FEXCore") || s.contains("vixemu")
+                                    || s.contains("linker64") || s.contains("SIGSEGV") || s.contains("null pointer")
+                                    || s.contains("dlopen") || s.contains("call_constructors")) {
+                                int from = Math.max(0, idx - 2);
+                                int to = Math.min(strs.size(), idx + 4);
+                                for (int k = from; k < to; k++) {
+                                    sb.append("  ").append(strs.get(k)).append("\n");
+                                    printed++;
+                                }
+                                sb.append("---\n");
+                            }
+                        }
                     }
                 } catch (Exception ignored) { }
             }
