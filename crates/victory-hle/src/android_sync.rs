@@ -18,21 +18,45 @@ pub enum WaitResult {
 }
 
 #[derive(Debug)]
-struct EventState {
-    signaled: bool,
-    manual_reset: bool,
+enum SyncState {
+    Event { signaled: bool, manual_reset: bool },
+    Semaphore { count: i64, max_count: i64 },
+}
+
+impl SyncState {
+    fn is_signaled(&self) -> bool {
+        match *self {
+            Self::Event { signaled, .. } => signaled,
+            Self::Semaphore { count, .. } => count > 0,
+        }
+    }
+
+    fn consume_signal(&mut self) {
+        match self {
+            Self::Event { signaled, manual_reset } => {
+                if !*manual_reset {
+                    *signaled = false;
+                }
+            }
+            Self::Semaphore { count, .. } => {
+                if *count > 0 {
+                    *count -= 1;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Event {
-    inner: Mutex<EventState>,
+    inner: Mutex<SyncState>,
     cv: Condvar,
 }
 
 impl Event {
     fn new(manual_reset: bool, initial_state: bool) -> Self {
         Self {
-            inner: Mutex::new(EventState {
+            inner: Mutex::new(SyncState::Event {
                 signaled: initial_state,
                 manual_reset,
             }),
@@ -40,43 +64,86 @@ impl Event {
         }
     }
 
+    fn new_semaphore(initial_count: i32, max_count: i32) -> Self {
+        let max_c = i64::from(max_count.max(1));
+        let init_c = i64::from(initial_count.max(0)).min(max_c);
+        Self {
+            inner: Mutex::new(SyncState::Semaphore {
+                count: init_c,
+                max_count: max_c,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
     fn set(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.signaled = true;
-        if guard.manual_reset {
-            self.cv.notify_all();
-        } else {
-            self.cv.notify_one();
+        match &mut *guard {
+            SyncState::Event { signaled, manual_reset } => {
+                *signaled = true;
+                if *manual_reset {
+                    self.cv.notify_all();
+                } else {
+                    self.cv.notify_one();
+                }
+            }
+            SyncState::Semaphore { count, max_count } => {
+                if *count < *max_count {
+                    *count += 1;
+                    self.cv.notify_one();
+                }
+            }
         }
     }
 
     fn reset(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.signaled = false;
+        if let SyncState::Event { signaled, .. } = &mut *guard {
+            *signaled = false;
+        }
+    }
+
+    fn release_semaphore(&self, release_count: i32) -> Option<i32> {
+        if release_count <= 0 {
+            return None;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let SyncState::Semaphore { count, max_count } = &mut *guard {
+            let prev = *count;
+            let next = prev.checked_add(i64::from(release_count))?;
+            if next > *max_count {
+                return None;
+            }
+            *count = next;
+            if release_count == 1 {
+                self.cv.notify_one();
+            } else {
+                self.cv.notify_all();
+            }
+            Some(prev.clamp(0, i64::from(i32::MAX)) as i32)
+        } else {
+            None
+        }
     }
 
     fn wait(&self, timeout: Option<Duration>) -> WaitResult {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.signaled {
-            if !guard.manual_reset {
-                guard.signaled = false;
-            }
+        if guard.is_signaled() {
+            guard.consume_signal();
             return WaitResult::Signaled;
         }
         let Some(limit) = timeout else {
-            while !guard.signaled {
+            while !guard.is_signaled() {
                 guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            if !guard.manual_reset {
-                guard.signaled = false;
-            }
+            guard.consume_signal();
             return WaitResult::Signaled;
         };
         if limit.is_zero() {
             return WaitResult::TimedOut;
         }
         let deadline = Instant::now() + limit;
-        while !guard.signaled {
+        while !guard.is_signaled() {
             let now = Instant::now();
             if now >= deadline {
                 return WaitResult::TimedOut;
@@ -87,16 +154,14 @@ impl Event {
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next_guard;
-            if guard.signaled {
+            if guard.is_signaled() {
                 break;
             }
             if result.timed_out() {
                 return WaitResult::TimedOut;
             }
         }
-        if !guard.manual_reset {
-            guard.signaled = false;
-        }
+        guard.consume_signal();
         WaitResult::Signaled
     }
 }
@@ -135,6 +200,29 @@ impl EventTable {
             .events
             .insert(handle, Arc::new(Event::new(manual_reset, initial_state)));
         handle
+    }
+
+    /// Creates a new semaphore handle (`initial_count`, `max_count`).
+    pub fn create_semaphore(&self, initial_count: i32, max_count: i32) -> u64 {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.next_handle == 0 {
+            guard.next_handle = 1;
+        }
+        let handle = guard.next_handle;
+        guard.next_handle = guard.next_handle.wrapping_add(1).max(1);
+        guard.events.insert(
+            handle,
+            Arc::new(Event::new_semaphore(initial_count, max_count)),
+        );
+        handle
+    }
+
+    pub fn release_semaphore(&self, handle: u64, release_count: i32) -> Option<i32> {
+        let event = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.events.get(&handle).cloned()
+        }?;
+        event.release_semaphore(release_count)
     }
 
     pub fn set(&self, handle: u64) -> bool {

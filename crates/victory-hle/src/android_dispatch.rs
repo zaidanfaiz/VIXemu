@@ -659,16 +659,67 @@ impl HleDispatcher {
                 }
             }
 
-            // --- Sync: Events, CriticalSections, SRWLock, ConditionVariable ---
+            // --- Sync: Events, Semaphores, Mutexes, CriticalSections, SRWLock, ConditionVariable ---
             "CreateEventW" | "CreateEventA" => {
                 let manual_reset = args.rdx != 0;
                 let initial_state = args.r8 != 0;
                 let handle = self.events.create(manual_reset, initial_state);
                 HleOutcome::Return(handle)
             }
+            "CreateEventExW" | "CreateEventExA" => {
+                let flags = args.r8 as u32;
+                let manual_reset = (flags & 0x1) != 0;
+                let initial_state = (flags & 0x2) != 0;
+                let handle = self.events.create(manual_reset, initial_state);
+                HleOutcome::Return(handle)
+            }
+            "CreateSemaphoreW"
+            | "CreateSemaphoreA"
+            | "CreateSemaphoreExW"
+            | "CreateSemaphoreExA" => {
+                let initial_count = args.rdx as i32;
+                let max_count = (args.r8 as i32).max(1);
+                let handle = self.events.create_semaphore(initial_count, max_count);
+                HleOutcome::Return(handle)
+            }
+            "ReleaseSemaphore" => {
+                let release_count = args.rdx as i32;
+                if let Some(prev) = self.events.release_semaphore(args.rcx, release_count) {
+                    if args.r8 != 0 {
+                        let _ = self.vm.write_u32(args.r8, prev as u32);
+                    }
+                    HleOutcome::Return(1)
+                } else {
+                    HleOutcome::Return(0)
+                }
+            }
+            "CreateMutexW" | "CreateMutexA" => {
+                let initial_owner = args.rdx != 0;
+                let handle = self.events.create_semaphore(if initial_owner { 0 } else { 1 }, 1);
+                HleOutcome::Return(handle)
+            }
+            "CreateMutexExW" | "CreateMutexExA" => {
+                let initial_owner = (args.r8 as u32 & 0x1) != 0;
+                let handle = self.events.create_semaphore(if initial_owner { 0 } else { 1 }, 1);
+                HleOutcome::Return(handle)
+            }
+            "ReleaseMutex" => {
+                let _ = self.events.release_semaphore(args.rcx, 1);
+                HleOutcome::Return(1)
+            }
+            "CreateWaitableTimerW"
+            | "CreateWaitableTimerA"
+            | "CreateWaitableTimerExW"
+            | "CreateWaitableTimerExA" => {
+                let handle = self.events.create(true, false);
+                HleOutcome::Return(handle)
+            }
+            "SetWaitableTimer" | "SetWaitableTimerEx" | "CancelWaitableTimer" => {
+                HleOutcome::Return(1)
+            }
             "SetEvent" => HleOutcome::Return(u64::from(self.events.set(args.rcx))),
             "ResetEvent" => HleOutcome::Return(u64::from(self.events.reset(args.rcx))),
-            "WaitForSingleObject" => {
+            "WaitForSingleObject" | "WaitForSingleObjectEx" => {
                 let ms = args.rdx as u32;
                 let timeout = if ms == u32::MAX {
                     Some(Duration::from_millis(50))
@@ -682,9 +733,41 @@ impl HleDispatcher {
                 };
                 HleOutcome::Return(code)
             }
+            "WaitForMultipleObjects" | "WaitForMultipleObjectsEx" => {
+                let count = (args.rcx as usize).min(64);
+                let handles_ptr = args.rdx;
+                let ms = args.r9 as u32;
+                let timeout = if ms == u32::MAX {
+                    Some(Duration::from_millis(50))
+                } else {
+                    Some(Duration::from_millis(u64::from(ms).min(50)))
+                };
+                if count == 0 || handles_ptr == 0 {
+                    return HleOutcome::Return(0);
+                }
+                for idx in 0..count {
+                    if let Ok(h) = self.vm.read_u64(handles_ptr + (idx as u64) * 8) {
+                        if matches!(
+                            self.events.wait(h, Some(Duration::ZERO)),
+                            WaitResult::Signaled | WaitResult::InvalidHandle
+                        ) {
+                            return HleOutcome::Return(idx as u64);
+                        }
+                    }
+                }
+                if let Ok(h0) = self.vm.read_u64(handles_ptr) {
+                    let code = match self.events.wait(h0, timeout) {
+                        WaitResult::Signaled | WaitResult::InvalidHandle => 0,
+                        WaitResult::TimedOut => 0x0000_0102,
+                    };
+                    return HleOutcome::Return(code);
+                }
+                HleOutcome::Return(0)
+            }
             "InitializeCriticalSection"
             | "InitializeCriticalSectionAndSpinCount"
-            | "InitializeCriticalSectionEx" => HleOutcome::Return(1),
+            | "InitializeCriticalSectionEx"
+            | "TryEnterCriticalSection" => HleOutcome::Return(1),
             "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => {
                 HleOutcome::Return(0)
             }
@@ -695,6 +778,10 @@ impl HleDispatcher {
             "AcquireSRWLockExclusive" | "AcquireSRWLockShared" => {
                 self.srw_locks.insert(args.rcx);
                 HleOutcome::Return(0)
+            }
+            "TryAcquireSRWLockExclusive" | "TryAcquireSRWLockShared" => {
+                self.srw_locks.insert(args.rcx);
+                HleOutcome::Return(1)
             }
             "ReleaseSRWLockExclusive" | "ReleaseSRWLockShared" => {
                 self.srw_locks.remove(&args.rcx);
@@ -710,12 +797,29 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(1)
             }
-            "Sleep" => {
+            "InitOnceBeginInitialize" => {
+                let already_init = args.rcx != 0 && self.vm.read_u64(args.rcx).unwrap_or(0) != 0;
+                if args.r8 != 0 {
+                    let _ = self.vm.write_u32(args.r8, u32::from(!already_init));
+                }
+                HleOutcome::Return(1)
+            }
+            "InitOnceComplete" => {
+                if args.rcx != 0 {
+                    let _ = self.vm.write_u64(args.rcx, args.r8 | 1);
+                }
+                HleOutcome::Return(1)
+            }
+            "Sleep" | "SleepEx" => {
                 let ms = (args.rcx as u64).min(50);
                 if ms > 0 {
                     std::thread::sleep(Duration::from_millis(ms));
                 }
                 HleOutcome::Return(0)
+            }
+            "SwitchToThread" => {
+                std::thread::yield_now();
+                HleOutcome::Return(1)
             }
 
             // --- File I/O (zero-copy pread on G:\) ---
