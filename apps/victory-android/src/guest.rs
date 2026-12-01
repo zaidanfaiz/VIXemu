@@ -624,7 +624,7 @@ fn run_guest_main(
                 &format!("Guest fault at addr={addr:#x} rip={rip:#x} (last_hle={last_sym})"),
             );
             if let Ok(hle) = hle_arc.lock() {
-                let mut dump_va = |tag: &str, va: u64| {
+                let dump_va = |tag: &str, va: u64| {
                     let mut buf = [0u8; 64];
                     if va >= 0x1_0000 && hle.vm.read_bytes(va, &mut buf).is_ok() {
                         let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();

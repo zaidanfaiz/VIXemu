@@ -752,6 +752,15 @@ impl HleDispatcher {
                 let n = (args.r8 as usize).min(4096);
                 let a = self.read_cstr(args.rcx, n).to_ascii_lowercase();
                 let b = self.read_cstr(args.rdx, n).to_ascii_lowercase();
+                // If the title's Scarlett G: XVC device singleton has a NULL vtable,
+                // let fiDevice::GetDevice fall back to the initialized Win32 fiDeviceLocal.
+                if n == 2
+                    && a == "g:"
+                    && b == "g:"
+                    && self.vm.read_u64(0x1478f5e80).unwrap_or(1) == 0
+                {
+                    return HleOutcome::Return(1);
+                }
                 let ord = match a.as_bytes().cmp(b.as_bytes()) {
                     std::cmp::Ordering::Less => (-1i64) as u64,
                     std::cmp::Ordering::Equal => 0,
