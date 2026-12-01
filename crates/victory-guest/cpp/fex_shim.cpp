@@ -7,6 +7,9 @@
 #include <FEXCore/Core/X86Enums.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Config/Config.h>
+#include <FEXCore/Debug/InternalThreadState.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <csetjmp>
 #include <memory>
@@ -47,6 +50,49 @@ class VixemuSignalDelegator final : public FEXCore::SignalDelegator {
 public:
     ~VixemuSignalDelegator() override = default;
 };
+
+static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
+    auto* frame = static_cast<FEXCore::Core::CpuStateFrame*>(frame_ptr);
+    if (frame != nullptr) {
+        const auto& fd_info = frame->SynchronousFaultData;
+        const uint64_t rip = frame->State.rip;
+        const uint64_t rsp = frame->State.gregs[FEXCore::X86State::REG_RSP];
+        const uint64_t rax = frame->State.gregs[FEXCore::X86State::REG_RAX];
+        uint8_t op0 = 0, op1 = 0, op2 = 0, op3 = 0;
+        if (rip >= 0x10000) {
+            const auto* p = reinterpret_cast<const uint8_t*>(rip);
+            op0 = p[0]; op1 = p[1]; op2 = p[2]; op3 = p[3];
+        }
+        char buf[512];
+        int n = snprintf(buf, sizeof(buf),
+            "[GUEST SYNC EX] sig=%u trap=%u code=%u err=0x%x fault_addr=0x%llx rip=0x%llx rsp=0x%llx rax=0x%llx op=%02x %02x %02x %02x\n",
+            static_cast<unsigned>(fd_info.Signal),
+            static_cast<unsigned>(fd_info.TrapNo),
+            static_cast<unsigned>(fd_info.si_code),
+            static_cast<unsigned>(fd_info.err_code),
+            static_cast<unsigned long long>(fd_info.FaultAddress),
+            static_cast<unsigned long long>(rip),
+            static_cast<unsigned long long>(rsp),
+            static_cast<unsigned long long>(rax),
+            op0, op1, op2, op3);
+        if (n > 0) {
+            int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) {
+                (void)write(fd, buf, static_cast<size_t>(n));
+                close(fd);
+            }
+        }
+        if (g_active_ctx != nullptr) {
+            copy_state_to_ctx(frame->State, g_active_ctx);
+        }
+    }
+    g_exit_reason = VIXEMU_EXIT_FAULT;
+    if (g_exit_jmp != nullptr) {
+        sigjmp_buf* jmp = g_exit_jmp;
+        g_exit_jmp = nullptr;
+        siglongjmp(*jmp, 3);
+    }
+}
 
 class VixemuSyscallHandler final : public FEXCore::HLE::SyscallHandler {
 public:
@@ -220,6 +266,8 @@ int32_t vixemu_fex_run_with_hle(
     if (thread == nullptr) {
         return VIXEMU_EXIT_FAULT;
     }
+    thread->CurrentFrame->Pointers.SynchronousExceptionHandler =
+        reinterpret_cast<uint64_t>(&vixemu_sync_exception_handler);
 
     sigjmp_buf jmp_buf;
     g_exit_jmp = &jmp_buf;
