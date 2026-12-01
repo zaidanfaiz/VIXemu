@@ -84,14 +84,15 @@ Write-Host "Configuring FEXCore (BUILD_FEXCORE_ONLY=ON) for arm64-v8a / android-
     "-DCMAKE_CXX_FLAGS=-include $compatHeader"
 if ($LASTEXITCODE -ne 0) { throw "CMake configure for FEXCore failed" }
 
-Write-Host "Building libFEXCore.a ..."
-& cmake --build $BuildDir --target FEXCore --parallel
-if ($LASTEXITCODE -ne 0) { throw "CMake build for FEXCore failed" }
+Write-Host "Building FEXCore + FEXCore_Base + JemallocDummy + static deps ..."
+& cmake --build $BuildDir --target FEXCore FEXCore_Base JemallocDummy fmt xxhash cephes_128bit --parallel
+if ($LASTEXITCODE -ne 0) { throw "CMake build for FEXCore targets failed" }
 
-# Collect all built static archives (libFEXCore.a + any bundled static deps).
+# Collect all built static archives (libFEXCore.a, libFEXCore_Base.a, libJemallocDummy.a, libfmt.a, etc.).
 $archives = Get-ChildItem -Path $BuildDir -Recurse -Filter '*.a' | Where-Object { $_.Length -gt 0 }
 foreach ($a in $archives) {
     Copy-Item -Path $a.FullName -Destination (Join-Path $OutDir $a.Name) -Force
+    Write-Host ("  archive: {0} ({1:N1} KB)" -f $a.Name, ($a.Length / 1KB))
 }
 
 # Compile the VIXemu C-ABI shim against FEXCore headers into libvixemu_fex_shim.a

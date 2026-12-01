@@ -1,4 +1,5 @@
-//! Conditionally links prebuilt Android FEXCore (`libFEXCore.a`) and
+//! Conditionally links prebuilt Android FEXCore (`libFEXCore.a`,
+//! `libFEXCore_Base.a`, `libJemallocDummy.a`, and transitive static deps) plus
 //! `libvixemu_fex_shim.a` when `VICTORY_FEXCORE_DIR` is provided.
 //!
 //! When `VICTORY_FEXCORE_DIR` is unset (the default for CI and Windows builds),
@@ -31,13 +32,44 @@ fn main() {
 
     println!("cargo:rustc-cfg=victory_fexcore");
     println!("cargo:rustc-link-search=native={}", dir.display());
+
+    // Core FEX archives in dependency order (repeated after transitive deps for
+    // circular references between FEXCore, FEXCore_Base, and JemallocDummy).
     println!("cargo:rustc-link-lib=static=vixemu_fex_shim");
     println!("cargo:rustc-link-lib=static=FEXCore");
-    for optional in ["vixl", "fmt", "xxhash", "Common"] {
-        if dir.join(format!("lib{optional}.a")).is_file() {
-            println!("cargo:rustc-link-lib=static={optional}");
+
+    let mut extra_libs: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(stem) = name.strip_prefix("lib").and_then(|s| s.strip_suffix(".a"))
+                && !matches!(stem, "vixemu_fex_shim" | "FEXCore" | "FEXCore_Base" | "JemallocDummy")
+            {
+                extra_libs.push(stem.to_owned());
+            }
         }
     }
+    extra_libs.sort();
+
+    if dir.join("libFEXCore_Base.a").is_file() {
+        println!("cargo:rustc-link-lib=static=FEXCore_Base");
+    }
+    if dir.join("libJemallocDummy.a").is_file() {
+        println!("cargo:rustc-link-lib=static=JemallocDummy");
+    }
+    for lib in &extra_libs {
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
+    if dir.join("libFEXCore_Base.a").is_file() {
+        println!("cargo:rustc-link-lib=static=FEXCore_Base");
+    }
+    if dir.join("libJemallocDummy.a").is_file() {
+        println!("cargo:rustc-link-lib=static=JemallocDummy");
+    }
+
     // FEXCore was built with ANDROID_STL=c++_static; add the NDK sysroot lib
     // directory and link libc++ statically so dlopen never misses libc++_shared.so.
     if let Ok(ndk) = env::var("ANDROID_NDK_HOME") {

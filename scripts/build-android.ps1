@@ -88,6 +88,10 @@ try {
     if (-not ((& $nm -D --defined-only $staged) -match '\bandroid_main\b')) {
         throw "android_main is not exported from the stripped library"
     }
+    $missingFex = & $nm -D -u $staged | Select-String 'FEXCore|vixemu_fex_|_ZN3fmt|XXH|cephes'
+    if ($missingFex) {
+        throw "libvictory_android.so has unresolved FEXCore symbols (would fail dlopen on Android):`n$($missingFex -join "`n")"
+    }
     $needed = (& $readelf -d $staged | Select-String 'NEEDED') -join "`n"
     $stagedCpp = Join-Path $jniLibs 'libc++_shared.so'
     if ($needed -match 'libc\+\+_shared\.so') {
