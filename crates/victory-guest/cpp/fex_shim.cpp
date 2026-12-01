@@ -179,8 +179,15 @@ VixemuFexHandle* vixemu_fex_create(uint32_t page_size, int32_t multiblock, const
     FEXCore::HostFeatures features{};
     features.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Linux;
     features.ProcessFeatures.Is64BitMode = 1;
+    features.DCacheLineLog2 = 4; // 64-byte cache line
     features.SupportsAtomics = 1;
     features.SupportsCRC = 1;
+    features.SupportsAES = 1;
+    features.SupportsPMULL_128Bit = 1;
+    features.SupportsSHA = 1;
+    features.SupportsFlagM = 1;
+    features.SupportsFlagM2 = 1;
+    features.SupportsAVXInst = 1; // Required for Xbox Scarlett / Series X binaries (AVX/AVX2 via NEON)
 
     h->signal_delegator = std::make_unique<VixemuSignalDelegator>();
     h->syscall_handler = std::make_unique<VixemuSyscallHandler>();
