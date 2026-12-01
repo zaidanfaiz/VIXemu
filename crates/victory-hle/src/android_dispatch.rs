@@ -752,14 +752,20 @@ impl HleDispatcher {
                 let n = (args.r8 as usize).min(4096);
                 let a = self.read_cstr(args.rcx, n).to_ascii_lowercase();
                 let b = self.read_cstr(args.rdx, n).to_ascii_lowercase();
-                // If the title's Scarlett G: XVC device singleton has a NULL vtable,
-                // let fiDevice::GetDevice fall back to the initialized Win32 fiDeviceLocal.
+                // If the title's Scarlett G: device singleton (0x1478f5e80) has a NULL
+                // vtable, bind it to the adjacent initialized Win32 fiDeviceLocal header
+                // at 0x1478f5eb0 so both G:/ and packroot:/ dispatch through CreateFileW.
                 if n == 2
                     && a == "g:"
                     && b == "g:"
                     && self.vm.read_u64(0x1478f5e80).unwrap_or(1) == 0
                 {
-                    return HleOutcome::Return(1);
+                    let mut hdr = [0u8; 16];
+                    if self.vm.read_bytes(0x1478f5eb0, &mut hdr).is_ok()
+                        && u64::from_le_bytes(hdr[0..8].try_into().unwrap_or([0; 8])) != 0
+                    {
+                        let _ = self.vm.write_bytes(0x1478f5e80, &hdr);
+                    }
                 }
                 let ord = match a.as_bytes().cmp(b.as_bytes()) {
                     std::cmp::Ordering::Less => (-1i64) as u64,
@@ -961,6 +967,50 @@ impl HleDispatcher {
                     let _ = self.vm.write_bytes(args.rcx, &out);
                 }
                 HleOutcome::Return(0)
+            }
+            "strcspn" => {
+                let s = self.read_cstr(args.rcx, 65536);
+                let reject = self.read_cstr(args.rdx, 256);
+                let reject_bytes = reject.as_bytes();
+                let pos = s
+                    .as_bytes()
+                    .iter()
+                    .position(|b| reject_bytes.contains(b))
+                    .unwrap_or(s.len());
+                HleOutcome::Return(pos as u64)
+            }
+            "strspn" => {
+                let s = self.read_cstr(args.rcx, 65536);
+                let accept = self.read_cstr(args.rdx, 256);
+                let accept_bytes = accept.as_bytes();
+                let pos = s
+                    .as_bytes()
+                    .iter()
+                    .position(|b| !accept_bytes.contains(b))
+                    .unwrap_or(s.len());
+                HleOutcome::Return(pos as u64)
+            }
+            "wcscspn" => {
+                let s = self.vm.read_utf16_z(args.rcx, 65536).unwrap_or_default();
+                let reject = self.vm.read_utf16_z(args.rdx, 256).unwrap_or_default();
+                let reject_u16: Vec<u16> = reject.encode_utf16().collect();
+                let s_u16: Vec<u16> = s.encode_utf16().collect();
+                let pos = s_u16
+                    .iter()
+                    .position(|u| reject_u16.contains(u))
+                    .unwrap_or(s_u16.len());
+                HleOutcome::Return(pos as u64)
+            }
+            "wcsspn" => {
+                let s = self.vm.read_utf16_z(args.rcx, 65536).unwrap_or_default();
+                let accept = self.vm.read_utf16_z(args.rdx, 256).unwrap_or_default();
+                let accept_u16: Vec<u16> = accept.encode_utf16().collect();
+                let s_u16: Vec<u16> = s.encode_utf16().collect();
+                let pos = s_u16
+                    .iter()
+                    .position(|u| !accept_u16.contains(u))
+                    .unwrap_or(s_u16.len());
+                HleOutcome::Return(pos as u64)
             }
             "strtok_s" => {
                 let mut p = if args.rcx != 0 {
