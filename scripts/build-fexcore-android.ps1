@@ -52,7 +52,19 @@ Write-Host "Configuring FEXCore (BUILD_FEXCORE_ONLY=ON) for arm64-v8a / android-
     "-DENABLE_LTO=OFF" `
     "-DENABLE_JEMALLOC=OFF" `
     "-DENABLE_JEMALLOC_GLIBC_ALLOC=OFF" `
-    "-DENABLE_CLANG_THIN_LTO=OFF"
+    "-DENABLE_CLANG_THIN_LTO=OFF" `
+    "-DTUNE_ARCH=armv8.2-a" `
+    "-DTUNE_CPU=none" `
+    "-DBUILD_TESTING=OFF" `
+    "-DCMAKE_DISABLE_FIND_PACKAGE_Qt5=ON" `
+    "-DCMAKE_DISABLE_FIND_PACKAGE_Qt6=ON" `
+    "-DCMAKE_CXX_FLAGS=-include D:/src/VIXemu/crates/victory-guest/cpp/android_atomic_ref_compat.h" `
+    "-DTUNE_ARCH=armv8.2-a" `
+    "-DTUNE_CPU=none" `
+    "-DBUILD_TESTING=OFF" `
+    "-DCMAKE_DISABLE_FIND_PACKAGE_Qt5=ON" `
+    "-DCMAKE_DISABLE_FIND_PACKAGE_Qt6=ON" `
+    "-DCMAKE_CXX_FLAGS=-include D:/src/VIXemu/crates/victory-guest/cpp/android_atomic_ref_compat.h"
 if ($LASTEXITCODE -ne 0) { throw "CMake configure for FEXCore failed" }
 
 Write-Host "Building libFEXCore.a ..."
@@ -75,6 +87,14 @@ Write-Host "Compiling VIXemu FEXCore C-ABI shim ..."
 & $clangxx "--target=aarch64-linux-android$Api" -std=c++20 -O2 -fPIC `
     "-I$FexSourceDir\FEXCore\include" `
     "-I$FexSourceDir\External\fmt\include" `
+    "-I$FexSourceDir\External\unordered_dense\include" `
+    "-I$FexSourceDir\FEXHeaderUtils" `
+    "-I$BuildDir\include" `
+    "-I$BuildDir\generated" `
+    "-DARCHITECTURE_arm64=1" `
+    "-fno-exceptions" `
+    "-include" `
+    "$shimDir\android_atomic_ref_compat.h" `
     "-I$BuildDir\FEXCore\include" `
     "-I$shimDir" `
     -c (Join-Path $shimDir 'fex_shim.cpp') `
