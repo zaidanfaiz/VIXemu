@@ -300,10 +300,19 @@ fn dispatch_hle_and_spawn_threads(
             } else {
                 "HLE"
             };
+            let extra = if traced
+                && matches!(entry.symbol.as_str(), "_strnicmp" | "strncmp" | "strcmp" | "_stricmp")
+            {
+                let s1 = hle.read_cstr_pub(args.rcx, 64);
+                let s2 = hle.read_cstr_pub(args.rdx, 64);
+                format!(" s1={s1:?} s2={s2:?} n={}", args.r8)
+            } else {
+                String::new()
+            };
             append_log(
                 log_path,
                 &format!(
-                    "[{tag}] #{} {}!{}(rcx={:#x}, rdx={:#x}) -> {:?}",
+                    "[{tag}] #{} {}!{}(rcx={:#x}, rdx={:#x}) -> {:?}{extra}",
                     hle.call_count, entry.dll, entry.symbol, args.rcx, args.rdx, res
                 ),
             );

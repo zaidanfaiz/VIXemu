@@ -298,6 +298,164 @@ impl HleDispatcher {
         page
     }
 
+    fn format_win64_printf(&self, fmt: &str, arglist: u64, wide_default: bool) -> String {
+        let mut out = String::new();
+        let bytes = fmt.as_bytes();
+        let mut i = 0usize;
+        let mut arg_idx = 0u64;
+        let next_arg = |idx: &mut u64| -> u64 {
+            let v = if arglist != 0 {
+                self.vm.read_u64(arglist + (*idx) * 8).unwrap_or(0)
+            } else {
+                0
+            };
+            *idx += 1;
+            v
+        };
+        while i < bytes.len() {
+            if bytes[i] != b'%' {
+                out.push(bytes[i] as char);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'%' {
+                out.push('%');
+                i += 1;
+                continue;
+            }
+            // Skip flags, width, precision
+            while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'*' {
+                let _ = next_arg(&mut arg_idx);
+                i += 1;
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'*' {
+                    let _ = next_arg(&mut arg_idx);
+                    i += 1;
+                } else {
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            // Length modifier
+            let mut is_long = false;
+            let mut is_wide_mod = false;
+            let mut is_short = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'l' => {
+                        if is_long {
+                            // ll
+                        } else {
+                            is_long = true;
+                            is_wide_mod = true;
+                        }
+                        i += 1;
+                    }
+                    b'h' => {
+                        is_short = true;
+                        i += 1;
+                    }
+                    b'z' | b'I' => {
+                        is_long = true;
+                        i += 1;
+                        if i + 1 < bytes.len() && bytes[i] == b'6' && bytes[i + 1] == b'4' {
+                            i += 2;
+                        } else if i + 1 < bytes.len() && bytes[i] == b'3' && bytes[i + 1] == b'2' {
+                            i += 2;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let spec = bytes[i];
+            i += 1;
+            match spec {
+                b's' => {
+                    let p = next_arg(&mut arg_idx);
+                    let use_wide = if is_short { false } else if is_wide_mod { true } else { wide_default };
+                    if use_wide {
+                        out.push_str(&self.vm.read_utf16_z(p, 4096).unwrap_or_default());
+                    } else {
+                        out.push_str(&self.read_cstr(p, 4096));
+                    }
+                }
+                b'S' => {
+                    let p = next_arg(&mut arg_idx);
+                    if wide_default {
+                        out.push_str(&self.read_cstr(p, 4096));
+                    } else {
+                        out.push_str(&self.vm.read_utf16_z(p, 4096).unwrap_or_default());
+                    }
+                }
+                b'd' | b'i' => {
+                    let v = next_arg(&mut arg_idx);
+                    if is_long {
+                        out.push_str(&(v as i64).to_string());
+                    } else {
+                        out.push_str(&(v as i32).to_string());
+                    }
+                }
+                b'u' => {
+                    let v = next_arg(&mut arg_idx);
+                    if is_long {
+                        out.push_str(&v.to_string());
+                    } else {
+                        out.push_str(&(v as u32).to_string());
+                    }
+                }
+                b'x' => {
+                    let v = next_arg(&mut arg_idx);
+                    if is_long {
+                        out.push_str(&format!("{v:x}"));
+                    } else {
+                        out.push_str(&format!("{:x}", v as u32));
+                    }
+                }
+                b'X' => {
+                    let v = next_arg(&mut arg_idx);
+                    if is_long {
+                        out.push_str(&format!("{v:X}"));
+                    } else {
+                        out.push_str(&format!("{:X}", v as u32));
+                    }
+                }
+                b'p' => {
+                    let v = next_arg(&mut arg_idx);
+                    out.push_str(&format!("{v:016X}"));
+                }
+                b'c' | b'C' => {
+                    let v = next_arg(&mut arg_idx) as u32;
+                    if let Some(ch) = char::from_u32(v) {
+                        out.push(ch);
+                    }
+                }
+                b'f' | b'F' | b'g' | b'G' | b'e' | b'E' => {
+                    let v = f64::from_bits(next_arg(&mut arg_idx));
+                    out.push_str(&format!("{v}"));
+                }
+                _ => {
+                    out.push('%');
+                    out.push(spec as char);
+                }
+            }
+        }
+        out
+    }
+
     fn current_guest_tid(&mut self) -> u32 {
         let cur = std::thread::current().id();
         if let Some(&tid) = self.host_tid_map.get(&cur) {
@@ -907,6 +1065,44 @@ impl HleDispatcher {
                 let _ = self.vm.write_bytes(dst_va, bytes);
                 self.last_error = 0;
                 HleOutcome::Return(bytes.len() as u64)
+            }
+            "__stdio_common_vsprintf"
+            | "__stdio_common_vsprintf_s"
+            | "__stdio_common_vsnprintf_s" => {
+                let dst = args.rdx;
+                let cap = args.r8 as usize;
+                let fmt_va = args.r9;
+                let arglist = self.read_stack_arg(args, 1);
+                let fmt = self.read_cstr(fmt_va, 4096);
+                let formatted = self.format_win64_printf(&fmt, arglist, false);
+                let bytes = formatted.as_bytes();
+                if dst != 0 && cap > 0 {
+                    let n = bytes.len().min(cap.saturating_sub(1));
+                    let mut out = Vec::with_capacity(n + 1);
+                    out.extend_from_slice(&bytes[..n]);
+                    out.push(0);
+                    let _ = self.vm.write_bytes(dst, &out);
+                }
+                HleOutcome::Return(bytes.len() as u64)
+            }
+            "__stdio_common_vswprintf" | "__stdio_common_vswprintf_s" => {
+                let dst = args.rdx;
+                let cap = args.r8 as usize;
+                let fmt_va = args.r9;
+                let arglist = self.read_stack_arg(args, 1);
+                let fmt = self.vm.read_utf16_z(fmt_va, 4096).unwrap_or_default();
+                let formatted = self.format_win64_printf(&fmt, arglist, true);
+                let units: Vec<u16> = formatted.encode_utf16().collect();
+                if dst != 0 && cap > 0 {
+                    let n = units.len().min(cap.saturating_sub(1));
+                    let mut out = Vec::with_capacity((n + 1) * 2);
+                    for &u in &units[..n] {
+                        out.extend_from_slice(&u.to_le_bytes());
+                    }
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    let _ = self.vm.write_bytes(dst, &out);
+                }
+                HleOutcome::Return(units.len() as u64)
             }
             "GetPackagesByPackageFamily" => HleOutcome::Return(15700), // APPMODEL_ERROR_NO_PACKAGE
             "GetThreadGroupAffinity" => {
