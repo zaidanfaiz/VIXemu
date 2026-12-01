@@ -54,10 +54,20 @@ pub fn encode_stub(id: u32) -> [u8; 16] {
     ]
 }
 
+fn encode_jump_stub(target_va: u64) -> [u8; 16] {
+    let b = target_va.to_le_bytes();
+    [
+        0x48, 0xB8, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], // mov rax, target_va
+        0xFF, 0xE0, // jmp rax
+        0x90, 0x90, 0x90, 0x90,
+    ]
+}
+
 /// Allocates non-null 16-byte guest trampoline addresses inside a committed
 /// executable page so every IAT slot resolves cleanly without `0x0`.
 pub struct TrampolineTable {
     page_base: u64,
+    helper_base: u64,
     capacity: usize,
     entries: Vec<TrampolineEntry>,
     by_va: HashMap<u64, usize>,
@@ -70,14 +80,18 @@ impl TrampolineTable {
         if pages == 0 {
             bail!("trampoline table needs at least one 4 KiB page");
         }
-        let size = pages
+        let stub_bytes = pages
             .checked_mul(PAGE_SIZE)
             .ok_or_else(|| anyhow::anyhow!("trampoline table size overflow"))?;
-        let base = vm.reserve(None, size, Protect::ReadWrite)?;
-        vm.commit(base, size, Protect::ReadWrite)?;
-        let capacity = (size / STUB_STRIDE) as usize;
+        let total_size = stub_bytes
+            .checked_add(PAGE_SIZE)
+            .ok_or_else(|| anyhow::anyhow!("trampoline table size overflow"))?;
+        let base = vm.reserve(None, total_size, Protect::ReadWrite)?;
+        vm.commit(base, total_size, Protect::ReadWrite)?;
+        let capacity = (stub_bytes / STUB_STRIDE) as usize;
         Ok(Self {
             page_base: base,
+            helper_base: base + stub_bytes,
             capacity,
             entries: Vec::new(),
             by_va: HashMap::new(),
@@ -124,11 +138,65 @@ impl TrampolineTable {
         Ok(stub_va)
     }
 
-    /// Writes executable x86-64 trap stubs into guest memory for all registered
-    /// entries and switches the stub page to `ExecuteRead`.
+    /// Writes executable x86-64 trap stubs (plus native CRT `_initterm` /
+    /// `_initterm_e` helpers) into guest memory and marks the pages executable.
     pub fn emit_stubs(&self, vm: &mut VirtualMemory) -> Result<()> {
+        let initterm_va = self.helper_base;
+        let initterm_e_va = self.helper_base + 0x80;
+
+        // Native x86-64 `_initterm(rcx=start, rdx=end)`
+        const INITTERM_CODE: [u8; 42] = [
+            0x53,                   // push rbx
+            0x56,                   // push rsi
+            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+            0x48, 0x89, 0xCB,       // mov rbx, rcx
+            0x48, 0x89, 0xD6,       // mov rsi, rdx
+            0x48, 0x39, 0xF3,       // cmp rbx, rsi
+            0x73, 0x10,             // jae +0x10
+            0x48, 0x8B, 0x03,       // mov rax, [rbx]
+            0x48, 0x83, 0xC3, 0x08, // add rbx, 8
+            0x48, 0x85, 0xC0,       // test rax, rax
+            0x74, 0xEF,             // jz -0x11
+            0xFF, 0xD0,             // call rax
+            0xEB, 0xEB,             // jmp -0x15
+            0x31, 0xC0,             // xor eax, eax
+            0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+            0x5E,                   // pop rsi
+            0x5B,                   // pop rbx
+            0xC3,                   // ret
+        ];
+        // Native x86-64 `_initterm_e(rcx=start, rdx=end)`
+        const INITTERM_E_CODE: [u8; 46] = [
+            0x53,                   // push rbx
+            0x56,                   // push rsi
+            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+            0x48, 0x89, 0xCB,       // mov rbx, rcx
+            0x48, 0x89, 0xD6,       // mov rsi, rdx
+            0x48, 0x39, 0xF3,       // cmp rbx, rsi
+            0x73, 0x14,             // jae +0x14
+            0x48, 0x8B, 0x03,       // mov rax, [rbx]
+            0x48, 0x83, 0xC3, 0x08, // add rbx, 8
+            0x48, 0x85, 0xC0,       // test rax, rax
+            0x74, 0xEF,             // jz -0x11
+            0xFF, 0xD0,             // call rax
+            0x85, 0xC0,             // test eax, eax
+            0x75, 0x04,             // jnz +0x04
+            0xEB, 0xE7,             // jmp -0x19
+            0x31, 0xC0,             // xor eax, eax
+            0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+            0x5E,                   // pop rsi
+            0x5B,                   // pop rbx
+            0xC3,                   // ret
+        ];
+        vm.write_bytes(initterm_va, &INITTERM_CODE)?;
+        vm.write_bytes(initterm_e_va, &INITTERM_E_CODE)?;
+
         for entry in &self.entries {
-            let code = encode_stub(entry.id);
+            let code = match entry.symbol.as_str() {
+                "_initterm" => encode_jump_stub(initterm_va),
+                "_initterm_e" => encode_jump_stub(initterm_e_va),
+                _ => encode_stub(entry.id),
+            };
             vm.write_bytes(entry.stub_va, &code)?;
         }
         let _ = vm.protect(self.page_base, Protect::ExecuteRead)?;

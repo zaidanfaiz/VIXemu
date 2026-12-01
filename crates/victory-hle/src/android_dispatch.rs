@@ -353,6 +353,20 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(0)
             }
+            "_register_onexit_function"
+            | "_initialize_onexit_table"
+            | "_crt_atexit"
+            | "_crt_at_quick_exit"
+            | "atexit"
+            | "_configure_narrow_argv"
+            | "_configure_wide_argv"
+            | "_initialize_narrow_environment"
+            | "_initialize_wide_environment"
+            | "_set_app_type"
+            | "_set_fmode"
+            | "_set_new_mode"
+            | "_controlfp_s"
+            | "__setusermatherr" => HleOutcome::Return(0),
             "QueryPerformanceCounter" => {
                 let ticks = (self.start_time.elapsed().as_nanos() / 100) as u64;
                 if args.rcx != 0 {

@@ -21,6 +21,7 @@ impl TebOffsets {
     pub const PROCESS_ID: u64 = 0x40;
     pub const THREAD_ID: u64 = 0x48;
     pub const TLS_ARRAY_PTR: u64 = 0x58;
+    pub const PEB_PTR: u64 = 0x60;
 }
 
 /// Allocated memory layout for one x86-64 guest thread.
@@ -74,8 +75,16 @@ impl ThreadPool {
         let teb_va = vm.reserve(None, PAGE_SIZE, Protect::ReadWrite)?;
         vm.commit(teb_va, PAGE_SIZE, Protect::ReadWrite)?;
 
-        let tls_va = vm.reserve(None, PAGE_SIZE, Protect::ReadWrite)?;
-        vm.commit(tls_va, PAGE_SIZE, Protect::ReadWrite)?;
+        // 64 KiB static TLS region: [0..0x100] holds module TLS slot pointers (`tls_va[i]`),
+        // and each module gets a 4 KiB zero-initialized TLS block starting at `tls_va + 0x1000`.
+        let tls_va = vm.reserve(None, PAGE_SIZE * 16, Protect::ReadWrite)?;
+        vm.commit(tls_va, PAGE_SIZE * 16, Protect::ReadWrite)?;
+        for slot in 0..15u64 {
+            vm.write_u64(tls_va + slot * 8, tls_va + (slot + 1) * PAGE_SIZE)?;
+        }
+
+        let peb_va = vm.reserve(None, PAGE_SIZE, Protect::ReadWrite)?;
+        vm.commit(peb_va, PAGE_SIZE, Protect::ReadWrite)?;
 
         let tid = self.next_tid;
         self.next_tid = self
@@ -91,6 +100,7 @@ impl ThreadPool {
         vm.write_u64(teb_va + TebOffsets::PROCESS_ID, 0x1000)?;
         vm.write_u64(teb_va + TebOffsets::THREAD_ID, u64::from(tid))?;
         vm.write_u64(teb_va + TebOffsets::TLS_ARRAY_PTR, tls_va)?;
+        vm.write_u64(teb_va + TebOffsets::PEB_PTR, peb_va)?;
 
         let thread = GuestThread {
             tid,
