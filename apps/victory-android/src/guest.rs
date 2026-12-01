@@ -26,6 +26,7 @@ use victory_pe::ImageInfo;
 const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
 static POST_GI_TRACE: AtomicU32 = AtomicU32::new(0);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SEEN_WINMAIN: std::sync::OnceLock<Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
 
 /// Parsed launcher settings from `victory/launcher.cfg`.
 pub struct LauncherCfg {
@@ -305,13 +306,21 @@ fn dispatch_hle_and_spawn_threads(
                     Ordering::Relaxed,
                 )
                 .is_ok();
-        if hle.call_count <= 64 || first_unimpl || traced || heartbeat || (is_milestone && hle.call_count <= 200_000) {
+        let first_winmain = hle.call_count >= 36_100
+            && SEEN_WINMAIN
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .map(|mut s| s.insert(import_id))
+                .unwrap_or(false);
+        if hle.call_count <= 64 || first_unimpl || first_winmain || traced || heartbeat || (is_milestone && hle.call_count <= 200_000) {
             let tag = if is_unimpl {
                 "UNIMPL"
             } else if is_milestone && hle.call_count > 64 {
                 "MILESTONE"
             } else if traced && hle.call_count > 64 {
                 "TRACE"
+            } else if first_winmain {
+                "WINMAIN"
             } else if heartbeat {
                 "HB"
             } else {
@@ -329,6 +338,19 @@ fn dispatch_hle_and_spawn_threads(
             } else if entry.symbol == "CreateFileA" {
                 let p = hle.read_cstr_pub(args.rcx, 256);
                 format!(" path={p:?}")
+            } else if entry.symbol == "QueryApiImpl" && args.rcx != 0 {
+                let mut g = [0u8; 16];
+                if hle.vm.read_bytes(args.rcx, &mut g).is_ok() {
+                    let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+                    let d2 = u16::from_le_bytes([g[4], g[5]]);
+                    let d3 = u16::from_le_bytes([g[6], g[7]]);
+                    format!(
+                        " clsid={d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                        g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
+                    )
+                } else {
+                    String::new()
+                }
             } else {
                 String::new()
             };
