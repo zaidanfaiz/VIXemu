@@ -28,7 +28,6 @@ const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u64 = 0x80;
 const PROCESS_HEAP_HANDLE: u64 = 0x0000_0001_0000_0000;
-const D3D12_DEVICE_HANDLE: u64 = 0x0000_0002_0000_0000;
 const XTASK_QUEUE_HANDLE: u64 = 0x0000_0003_0000_0000;
 
 /// Win64 fastcall register + stack snapshot for an HLE import call.
@@ -275,25 +274,25 @@ impl HleDispatcher {
         }
         // Layout inside 4 KiB RWX COM stub page:
         // +0x000: COM object (*vtable = page + 0x010)
-        // +0x010..+0x210: 64-entry vtable
-        // +0x300: QueryInterface(this=rcx, riid=rdx, ppv=r8):
+        // +0x010..+0x810: 256-entry vtable (covers IGameInput, IXAudio2, ID3D12DeviceX)
+        // +0x900: QueryInterface(this=rcx, riid=rdx, ppv=r8):
         //         test r8, r8; jz +3; mov [r8], rcx; xor eax, eax; ret
-        // +0x310: AddRef / Release: mov eax, 1; ret
-        // +0x320: generic S_OK method: xor eax, eax; ret
+        // +0x910: AddRef / Release: mov eax, 1; ret
+        // +0x920: generic S_OK method: xor eax, eax; ret
         let qi_code: [u8; 11] = [0x4D, 0x85, 0xC0, 0x74, 0x03, 0x49, 0x89, 0x08, 0x31, 0xC0, 0xC3];
         let ref_code: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
         let ok_code: [u8; 3] = [0x31, 0xC0, 0xC3];
-        let _ = self.vm.write_bytes(page + 0x300, &qi_code);
-        let _ = self.vm.write_bytes(page + 0x310, &ref_code);
-        let _ = self.vm.write_bytes(page + 0x320, &ok_code);
+        let _ = self.vm.write_bytes(page + 0x900, &qi_code);
+        let _ = self.vm.write_bytes(page + 0x910, &ref_code);
+        let _ = self.vm.write_bytes(page + 0x920, &ok_code);
 
         let vtable = page + 0x010;
         let _ = self.vm.write_u64(page, vtable);
-        let _ = self.vm.write_u64(vtable, page + 0x300); // QueryInterface
-        let _ = self.vm.write_u64(vtable + 8, page + 0x310); // AddRef
-        let _ = self.vm.write_u64(vtable + 16, page + 0x310); // Release
-        for slot in 3..64u64 {
-            let _ = self.vm.write_u64(vtable + slot * 8, page + 0x320);
+        let _ = self.vm.write_u64(vtable, page + 0x900); // QueryInterface
+        let _ = self.vm.write_u64(vtable + 8, page + 0x910); // AddRef
+        let _ = self.vm.write_u64(vtable + 16, page + 0x910); // Release
+        for slot in 3..256u64 {
+            let _ = self.vm.write_u64(vtable + slot * 8, page + 0x920);
         }
         self.xgr_com_va = page;
         page
@@ -1426,11 +1425,57 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(0)
             }
+            "GetUserDefaultGeoName" => {
+                let geo: [u16; 3] = [b'U' as u16, b'S' as u16, 0];
+                if args.rcx != 0 && args.rdx >= 3 {
+                    let mut bytes = [0u8; 6];
+                    for (i, u) in geo.iter().enumerate() {
+                        bytes[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+                    }
+                    let _ = self.vm.write_bytes(args.rcx, &bytes);
+                }
+                HleOutcome::Return(3)
+            }
+            "GetUserDefaultLocaleName" | "GetSystemDefaultLocaleName" => {
+                let loc: [u16; 6] = [b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16, 0];
+                if args.rcx != 0 && args.rdx >= 6 {
+                    let mut bytes = [0u8; 12];
+                    for (i, u) in loc.iter().enumerate() {
+                        bytes[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+                    }
+                    let _ = self.vm.write_bytes(args.rcx, &bytes);
+                }
+                HleOutcome::Return(6)
+            }
+            "GetUserDefaultUILanguage" | "GetSystemDefaultUILanguage" => HleOutcome::Return(0x0409),
+            "GameInputCreate" | "XAudio2Create" => {
+                let obj = self.ensure_xgr_com_object();
+                if args.rcx != 0 {
+                    let _ = self.vm.write_u64(args.rcx, obj);
+                }
+                HleOutcome::Return(0)
+            }
+            "#1" if dll.eq_ignore_ascii_case("GameInput.dll") => {
+                let obj = self.ensure_xgr_com_object();
+                if args.rcx != 0 {
+                    let _ = self.vm.write_u64(args.rcx, obj);
+                }
+                HleOutcome::Return(0)
+            }
             "D3D12ConfigureVirtualMemoryX" => HleOutcome::Return(0),
-            "D3D12CreateDevice" | "D3D12CreateDeviceX" => {
+            "D3D12CreateDevice" => {
                 let _ = self.d3d12.create_command_queue(0);
+                let dev = self.ensure_xgr_com_object();
                 if args.r9 != 0 {
-                    let _ = self.vm.write_u64(args.r9, D3D12_DEVICE_HANDLE);
+                    let _ = self.vm.write_u64(args.r9, dev);
+                }
+                HleOutcome::Return(0)
+            }
+            "D3D12CreateDeviceX" => {
+                let _ = self.d3d12.create_command_queue(0);
+                let dev = self.ensure_xgr_com_object();
+                if args.r8 != 0 {
+                    let _ = self.vm.write_u64(args.r8, dev);
                 }
                 HleOutcome::Return(0)
             }

@@ -270,10 +270,12 @@ fn dispatch_hle_and_spawn_threads(
                 | "D3D12CreateDevice"
                 | "D3D12CreateDeviceX"
                 | "D3D12ConfigureVirtualMemoryX"
+                | "GameInputCreate"
+                | "XAudio2Create"
                 | "XGameRuntimeInitialize"
                 | "XTaskQueueCreate"
                 | "XUserAddAsync"
-        );
+        ) || (entry.symbol == "#1" && entry.dll.eq_ignore_ascii_case("GameInput.dll"));
         if hle.call_count <= 64 || first_unimpl || (is_milestone && hle.call_count <= 200_000) {
             let tag = if is_unimpl { "UNIMPL" } else if is_milestone && hle.call_count > 64 { "MILESTONE" } else { "HLE" };
             append_log(
