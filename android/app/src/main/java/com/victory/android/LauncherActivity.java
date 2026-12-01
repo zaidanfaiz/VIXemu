@@ -894,6 +894,33 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    private String readLastSystemCrash() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "";
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return "";
+            List<android.app.ApplicationExitInfo> exits = am.getHistoricalProcessExitReasons(getPackageName(), 0, 3);
+            if (exits == null || exits.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder();
+            sb.append("\n=== Android System Exit Reasons (Tombstone) ===\n");
+            for (android.app.ApplicationExitInfo info : exits) {
+                sb.append("reason=").append(info.getReason())
+                  .append(" status/sig=").append(info.getStatus())
+                  .append(" desc=").append(info.getDescription()).append("\n");
+                try (InputStream trace = info.getTraceInputStream()) {
+                    if (trace != null) {
+                        byte[] buf = new byte[16384];
+                        int n = trace.read(buf);
+                        if (n > 0) sb.append(new String(buf, 0, n, StandardCharsets.UTF_8)).append("\n");
+                    }
+                } catch (Exception ignored) { }
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "\n[exit-info error: " + e.getMessage() + "]\n";
+        }
+    }
+
     private String buildFullExportLog() {
         StringBuilder sb = new StringBuilder();
         sb.append("VIXemu Runtime Log Export\n");
@@ -904,6 +931,7 @@ public class LauncherActivity extends Activity {
         sb.append("Selected Exe: ").append(selectedExePath).append("\n");
         sb.append("------------------------------------------------------------\n");
         sb.append(readLogTail(256 * 1024));
+        sb.append(readLastSystemCrash());
         return sb.toString();
     }
 
