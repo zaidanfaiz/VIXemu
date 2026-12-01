@@ -92,6 +92,7 @@ pub struct HleDispatcher {
     cmdline_w_va: u64,
     cmdline_a_va: u64,
     env_w_va: u64,
+    crt_globals_va: u64,
     tls_slots: Vec<Option<u64>>,
     heap_allocs: HashMap<u64, u64>,
     file_offsets: HashMap<u64, u64>,
@@ -126,6 +127,7 @@ impl HleDispatcher {
             cmdline_w_va: 0,
             cmdline_a_va: 0,
             env_w_va: 0,
+            crt_globals_va: 0,
             tls_slots: Vec::new(),
             heap_allocs: HashMap::new(),
             file_offsets: HashMap::new(),
@@ -189,6 +191,52 @@ impl HleDispatcher {
             .collect();
         utf16.extend_from_slice(&[0, 0]);
         let _ = self.vm.write_bytes(dst_va + 44, &utf16);
+    }
+
+    fn ensure_crt_globals(&mut self) -> u64 {
+        if self.crt_globals_va != 0 {
+            return self.crt_globals_va;
+        }
+        if self.cmdline_a_va == 0 {
+            self.cmdline_a_va = self.alloc_guest_bytes(b"G:\\game.exe\0");
+        }
+        if self.cmdline_w_va == 0 {
+            let utf16: Vec<u8> = "G:\\game.exe\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            self.cmdline_w_va = self.alloc_guest_bytes(&utf16);
+        }
+        let Ok(page) = self.vm.reserve(None, 4096, Protect::ReadWrite) else {
+            return 0;
+        };
+        if self.vm.commit(page, 4096, Protect::ReadWrite).is_err() {
+            return 0;
+        }
+        // Layout inside 4 KiB CRT globals page:
+        // +0x000: int _commode = 0
+        // +0x008: int _fmode = 0x4000
+        // +0x010: int __argc = 1
+        // +0x018: char** __argv -> +0x040 ([cmdline_a_va, 0])
+        // +0x020: wchar_t** __wargv -> +0x058 ([cmdline_w_va, 0])
+        // +0x028: char** _environ -> +0x070 ([0])
+        // +0x030: wchar_t** _wenviron -> +0x078 ([0])
+        // +0x200..: FILE _iob[8] (64 bytes each)
+        let _ = self.vm.write_u32(page + 0x000, 0);
+        let _ = self.vm.write_u32(page + 0x008, 0x4000);
+        let _ = self.vm.write_u32(page + 0x010, 1);
+        let _ = self.vm.write_u64(page + 0x040, self.cmdline_a_va);
+        let _ = self.vm.write_u64(page + 0x048, 0);
+        let _ = self.vm.write_u64(page + 0x018, page + 0x040);
+        let _ = self.vm.write_u64(page + 0x058, self.cmdline_w_va);
+        let _ = self.vm.write_u64(page + 0x060, 0);
+        let _ = self.vm.write_u64(page + 0x020, page + 0x058);
+        let _ = self.vm.write_u64(page + 0x070, 0);
+        let _ = self.vm.write_u64(page + 0x028, page + 0x070);
+        let _ = self.vm.write_u64(page + 0x078, 0);
+        let _ = self.vm.write_u64(page + 0x030, page + 0x078);
+        self.crt_globals_va = page;
+        page
     }
 
     /// Dispatches a single imported `(dll, symbol)` call from x86-64 guest code.
@@ -366,7 +414,26 @@ impl HleDispatcher {
             | "_set_fmode"
             | "_set_new_mode"
             | "_controlfp_s"
-            | "__setusermatherr" => HleOutcome::Return(0),
+            | "__setusermatherr"
+            | "_lock_locales"
+            | "_unlock_locales" => HleOutcome::Return(0),
+            "__p__commode" => HleOutcome::Return(self.ensure_crt_globals()),
+            "__p__fmode" => HleOutcome::Return(self.ensure_crt_globals() + 0x008),
+            "__p___argc" => HleOutcome::Return(self.ensure_crt_globals() + 0x010),
+            "__p___argv" => HleOutcome::Return(self.ensure_crt_globals() + 0x018),
+            "__p___wargv" => HleOutcome::Return(self.ensure_crt_globals() + 0x020),
+            "__p__environ" => HleOutcome::Return(self.ensure_crt_globals() + 0x028),
+            "__p__wenviron" => HleOutcome::Return(self.ensure_crt_globals() + 0x030),
+            "_get_initial_narrow_environment" => {
+                HleOutcome::Return(self.ensure_crt_globals() + 0x070)
+            }
+            "_get_initial_wide_environment" => {
+                HleOutcome::Return(self.ensure_crt_globals() + 0x078)
+            }
+            "__acrt_iob_func" => {
+                let idx = (args.rcx as u64).min(7);
+                HleOutcome::Return(self.ensure_crt_globals() + 0x200 + idx * 64)
+            }
             "QueryPerformanceCounter" => {
                 let ticks = (self.start_time.elapsed().as_nanos() / 100) as u64;
                 if args.rcx != 0 {
