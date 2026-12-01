@@ -623,6 +623,23 @@ fn run_guest_main(
                 log_path,
                 &format!("Guest fault at addr={addr:#x} rip={rip:#x} (last_hle={last_sym})"),
             );
+            if let Ok(hle) = hle_arc.lock() {
+                let mut dump_va = |tag: &str, va: u64| {
+                    let mut buf = [0u8; 64];
+                    if va >= 0x1_0000 && hle.vm.read_bytes(va, &mut buf).is_ok() {
+                        let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+                        append_log(log_path, &format!("[DUMP] {tag}@{va:#x}: {hex}"));
+                    }
+                };
+                if let Ok(ret_va) = hle.vm.read_u64(ctx.rsp.saturating_sub(8)) {
+                    dump_va("ret_m8", ret_va);
+                }
+                if let Ok(ret_va0) = hle.vm.read_u64(ctx.rsp) {
+                    dump_va("ret_0", ret_va0);
+                }
+                dump_va("worker_478", 0x144ffe1b0);
+                dump_va("global_e80", 0x1478f5e80);
+            }
             format!("{label}:FAULT CALLS:{calls}")
         }
         Ok(other) => format!("{label}:{other:?} CALLS:{calls}"),
