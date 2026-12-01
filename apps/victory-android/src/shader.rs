@@ -64,9 +64,15 @@ pub struct Plan {
 /// stage, else the WGSL transcription. Every fallback says why in the log.
 pub fn compile(draw_parameters: bool, title_dir: Option<&Path>) -> Result<Plan> {
     let pixels = title::find(title_dir)?;
-    let fill = match pixels.iter().find(|pixel| pixel.colours == 1) {
-        Some(pixel) => title_stages(pixel)?,
-        None => embedded(draw_parameters)?,
+    let vertex = if draw_parameters {
+        title::find_vertex(title_dir)?
+    } else {
+        None
+    };
+    let fill = match (vertex.as_ref(), pixels.iter().find(|pixel| pixel.colours == 1)) {
+        (Some(vertex), Some(pixel)) => title_vertex_stages(vertex, pixel)?,
+        (None, Some(pixel)) => title_stages(pixel)?,
+        (_, None) => embedded(draw_parameters)?,
     };
     let multi = match pixels
         .iter()
@@ -99,6 +105,29 @@ fn embedded(draw_parameters: bool) -> Result<Modules> {
 /// three positions from the vertex index, and the `float4` varying the pixel
 /// stage reads. Everything that computes a pixel below this line is the
 /// title's own machine code, translated.
+/// Both stages from the title itself: its vertex shader (fetching from a
+/// `Buffer` SRV texel buffer) paired with its one-target pixel shader.
+fn title_vertex_stages(vertex: &title::Vertex, pixel: &title::Pixel) -> Result<Modules> {
+    tracing::info!(
+        vertex = %vertex.name,
+        pixel = %pixel.name,
+        colours = pixel.colours,
+        "drawing with the title's own vertex and pixel shaders"
+    );
+    Ok(Modules {
+        vertex: Stage {
+            words: vertex.translation.words.clone(),
+            entry: CString::new(vertex.translation.entry.clone())
+                .context("the title's vertex entry point's name")?,
+        },
+        fragment: Stage {
+            words: pixel.translation.words.clone(),
+            entry: CString::new(pixel.translation.entry.clone())
+                .context("the title's pixel entry point's name")?,
+        },
+    })
+}
+
 fn title_stages(pixel: &title::Pixel) -> Result<Modules> {
     let vertex = naga_stage(VERTEX_SOURCE, c"vs_main")?;
     tracing::info!(

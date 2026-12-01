@@ -280,9 +280,236 @@ pub fn pool(device: &ash::Device, layouts: &Layouts) -> Result<vk::DescriptorPoo
     unsafe { device.create_descriptor_pool(&create, None) }.context("creating the descriptor pool")
 }
 
+/// Default upper bound on slots in a single update-after-bind descriptor heap.
+/// Mobile GPUs (such as Adreno 830) share RAM with the CPU, so a title asking
+/// for a million-entry desktop heap is clamped to a safe power-of-two ceiling.
+pub const MAX_HEAP_SLOTS: u32 = 65_536;
+
+/// Rounds a requested descriptor-heap slot count up to the next power of two,
+/// clamped to `[1, limit]` (where `limit` is itself floored to a power of two).
+pub fn heap_capacity(requested: u32, limit: u32) -> u32 {
+    let cap = limit.max(1);
+    let max_pow2 = 1u32 << (31 - cap.leading_zeros());
+    let need = requested.max(1);
+    let pow2 = need.checked_next_power_of_two().unwrap_or(max_pow2);
+    pow2.min(max_pow2)
+}
+
+/// One update-after-bind descriptor heap, matching a console's 2^n-slot
+/// descriptor table (CBV/SRV/UAV or sampler heap) on Vulkan.
+pub struct Heap {
+    pub kind: reflect::Kind,
+    pub capacity: u32,
+    pub layout: vk::DescriptorSetLayout,
+    pub pool: vk::DescriptorPool,
+    pub set: vk::DescriptorSet,
+}
+
+impl Heap {
+    /// Creates an `UPDATE_AFTER_BIND` descriptor set layout, pool, and single
+    /// descriptor set sized to a power-of-two slot count capped at
+    /// [`MAX_HEAP_SLOTS`].
+    pub fn new(
+        device: &ash::Device,
+        kind: reflect::Kind,
+        requested_slots: u32,
+        stages: vk::ShaderStageFlags,
+    ) -> Result<Self> {
+        let capacity = heap_capacity(requested_slots, MAX_HEAP_SLOTS);
+        let binding = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(kind.descriptor_type())
+            .descriptor_count(capacity)
+            .stage_flags(stages)];
+        let binding_flags = [
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+        ];
+        let mut flags_info =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
+        let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+            .bindings(&binding)
+            .push_next(&mut flags_info);
+        let layout = unsafe { device.create_descriptor_set_layout(&layout_info, None) }
+            .context("creating update-after-bind descriptor heap layout")?;
+
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(kind.descriptor_type())
+            .descriptor_count(capacity)];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+        let pool = match unsafe { device.create_descriptor_pool(&pool_info, None) } {
+            Ok(pool) => pool,
+            Err(err) => {
+                unsafe { device.destroy_descriptor_set_layout(layout, None) };
+                return Err(err).context("creating update-after-bind descriptor heap pool");
+            }
+        };
+
+        let layouts = [layout];
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&layouts);
+        let set = match unsafe { device.allocate_descriptor_sets(&alloc_info) } {
+            Ok(sets) => sets[0],
+            Err(err) => {
+                unsafe {
+                    device.destroy_descriptor_pool(pool, None);
+                    device.destroy_descriptor_set_layout(layout, None);
+                }
+                return Err(err).context("allocating update-after-bind descriptor heap set");
+            }
+        };
+
+        Ok(Self {
+            kind,
+            capacity,
+            layout,
+            pool,
+            set,
+        })
+    }
+
+    /// Writes an image or sampler descriptor into `slot`.
+    ///
+    /// # Safety
+    ///
+    /// `view` and `sampler` must remain valid while referenced by submitted work.
+    pub unsafe fn write_image(
+        &self,
+        device: &ash::Device,
+        slot: u32,
+        view: vk::ImageView,
+        sampler: vk::Sampler,
+    ) -> Result<()> {
+        if slot >= self.capacity {
+            anyhow::bail!(
+                "descriptor heap slot {slot} out of bounds (capacity {})",
+                self.capacity
+            );
+        }
+        let info = match self.kind {
+            reflect::Kind::SampledImage => vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            reflect::Kind::CombinedImageSampler => vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .sampler(sampler)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            reflect::Kind::Sampler => vk::DescriptorImageInfo::default().sampler(sampler),
+            reflect::Kind::StorageImage => vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL),
+            other => anyhow::bail!("heap kind {other:?} does not accept image descriptors"),
+        };
+        let infos = [info];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(0)
+            .dst_array_element(slot)
+            .descriptor_type(self.kind.descriptor_type())
+            .image_info(&infos)];
+        unsafe { device.update_descriptor_sets(&write, &[]) };
+        Ok(())
+    }
+
+    /// Writes a uniform or storage buffer descriptor into `slot`.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must remain valid while referenced by submitted work.
+    pub unsafe fn write_buffer(
+        &self,
+        device: &ash::Device,
+        slot: u32,
+        buffer: vk::Buffer,
+        offset: u64,
+        range: u64,
+    ) -> Result<()> {
+        if slot >= self.capacity {
+            anyhow::bail!(
+                "descriptor heap slot {slot} out of bounds (capacity {})",
+                self.capacity
+            );
+        }
+        match self.kind {
+            reflect::Kind::UniformBuffer | reflect::Kind::StorageBuffer => {}
+            other => anyhow::bail!("heap kind {other:?} does not accept buffer descriptors"),
+        }
+        let infos = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(offset)
+            .range(range)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(0)
+            .dst_array_element(slot)
+            .descriptor_type(self.kind.descriptor_type())
+            .buffer_info(&infos)];
+        unsafe { device.update_descriptor_sets(&write, &[]) };
+        Ok(())
+    }
+
+    /// Writes a uniform or storage texel-buffer view into `slot`.
+    ///
+    /// # Safety
+    ///
+    /// `view` must remain valid while referenced by submitted work.
+    pub unsafe fn write_texels(
+        &self,
+        device: &ash::Device,
+        slot: u32,
+        view: vk::BufferView,
+    ) -> Result<()> {
+        if slot >= self.capacity {
+            anyhow::bail!(
+                "descriptor heap slot {slot} out of bounds (capacity {})",
+                self.capacity
+            );
+        }
+        match self.kind {
+            reflect::Kind::SampledTexelBuffer | reflect::Kind::StorageTexelBuffer => {}
+            other => anyhow::bail!("heap kind {other:?} does not accept texel buffer descriptors"),
+        }
+        let views = [view];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(self.set)
+            .dst_binding(0)
+            .dst_array_element(slot)
+            .descriptor_type(self.kind.descriptor_type())
+            .texel_buffer_view(&views)];
+        unsafe { device.update_descriptor_sets(&write, &[]) };
+        Ok(())
+    }
+
+    /// # Safety
+    ///
+    /// The heap must not be in use by a submitted command buffer.
+    pub unsafe fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            device.destroy_descriptor_pool(self.pool, None);
+            device.destroy_descriptor_set_layout(self.layout, None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::widest;
+    use super::{MAX_HEAP_SLOTS, heap_capacity, widest};
+
+    #[test]
+    fn heap_capacity_rounds_to_power_of_two_and_clamps() {
+        assert_eq!(heap_capacity(0, MAX_HEAP_SLOTS), 1);
+        assert_eq!(heap_capacity(1, MAX_HEAP_SLOTS), 1);
+        assert_eq!(heap_capacity(3, MAX_HEAP_SLOTS), 4);
+        assert_eq!(heap_capacity(64, MAX_HEAP_SLOTS), 64);
+        assert_eq!(heap_capacity(65, MAX_HEAP_SLOTS), 128);
+        assert_eq!(heap_capacity(u32::MAX, MAX_HEAP_SLOTS), MAX_HEAP_SLOTS);
+        assert_eq!(heap_capacity(100, 100), 64);
+    }
 
     #[test]
     fn an_unbounded_array_wins_over_a_declared_length() {

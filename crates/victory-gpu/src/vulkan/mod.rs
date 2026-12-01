@@ -36,7 +36,7 @@ pub mod image;
 pub mod pipeline;
 pub mod reflect;
 
-pub use descriptor::Layouts;
+pub use descriptor::{Heap, Layouts};
 pub use image::{Copy, Image, Texels};
 pub use pipeline::{
     Blend, D3d12Blend, D3d12Depth, D3d12Raster, Graphics, Raster, Stage, State, Target,

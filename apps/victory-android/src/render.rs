@@ -90,6 +90,9 @@ pub struct Renderer {
     /// The textured draw, when this driver took its image and its sampler. A
     /// device that refuses them loses the tiles, never the frame.
     overlay: Option<Overlay>,
+    /// Synthetic vertex texel buffer fed to the title's vertex stage when it
+    /// fetches vertices from a `Buffer` SRV.
+    texels: Option<vulkan::Texels>,
     uniform: vk::Buffer,
     uniform_memory: vk::DeviceMemory,
     uniform_mapped: *mut u8,
@@ -138,7 +141,40 @@ impl Renderer {
         let descriptor_set = unsafe { allocate_set(&device, descriptor_pool, &layouts)? };
         let (uniform, uniform_memory, uniform_mapped) =
             unsafe { create_uniform_buffer(&device, &memory)? };
-        unsafe { write_uniform_buffer(&device, descriptor_set, &layouts, uniform)? };
+        if layouts
+            .set(0)
+            .iter()
+            .any(|b| b.kind == vulkan::reflect::Kind::UniformBuffer)
+        {
+            unsafe { write_uniform_buffer(&device, descriptor_set, &layouts, uniform)? };
+        }
+        let texels = if layouts.set(0).iter().any(|b| {
+            matches!(
+                b.kind,
+                vulkan::reflect::Kind::SampledTexelBuffer
+                    | vulkan::reflect::Kind::StorageTexelBuffer
+            )
+        }) {
+            let vertices = synthetic_vertices();
+            let uploaded = unsafe {
+                vulkan::Texels::upload(
+                    &device,
+                    &memory,
+                    &vertices,
+                    vk::Format::R32G32B32A32_SFLOAT,
+                )?
+            };
+            unsafe {
+                vulkan::descriptor::bind_texels(&device, descriptor_set, layouts.set(0), uploaded.view)?;
+            }
+            tracing::info!(
+                bytes = vertices.len(),
+                "bound synthetic vertex texel buffer for the title's vertex stage"
+            );
+            Some(uploaded)
+        } else {
+            None
+        };
 
         let size = (window.width().max(1) as u32, window.height().max(1) as u32);
         let built = unsafe {
@@ -218,6 +254,7 @@ impl Renderer {
             memory,
             offscreen,
             overlay,
+            texels,
             uniform,
             uniform_memory,
             uniform_mapped,
@@ -507,6 +544,9 @@ impl Drop for Renderer {
             self.layouts.destroy(&self.device);
             self.device.destroy_descriptor_pool(self.descriptor_pool, None);
             self.shaders.destroy(&self.device);
+            if let Some(texels) = self.texels.take() {
+                texels.destroy(&self.device);
+            }
             self.device.unmap_memory(self.uniform_memory);
             self.device.destroy_buffer(self.uniform, None);
             self.device.free_memory(self.uniform_memory, None);
@@ -1720,6 +1760,37 @@ unsafe fn create_pipeline(
             },
         )
     }
+}
+
+/// Synthetic full-screen triangle vertices packed as `R32G32B32A32_SFLOAT`
+/// texels for a title vertex stage that fetches vertices from a `Buffer` SRV.
+/// Padded to 16 `float4` entries (256 bytes) so indexed fetches stay in bounds.
+fn synthetic_vertices() -> Vec<u8> {
+    let verts: [[f32; 4]; 16] = [
+        [-1.0, -1.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [-1.0, -1.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [-1.0, -1.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [-1.0, -1.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut bytes = Vec::with_capacity(verts.len() * 16);
+    for v in &verts {
+        for f in v {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    bytes
 }
 
 fn memory_type_index(

@@ -29,6 +29,66 @@ pub struct Pixel {
     pub colours: u32,
 }
 
+/// A vertex shader of the title's that fetches vertices from a `Buffer` SRV
+/// (bound as a Vulkan uniform texel buffer) rather than vertex attributes.
+pub struct Vertex {
+    /// The container's file name, for the log line.
+    pub name: String,
+    pub translation: Translation,
+}
+
+/// The first vertex container in `dir` that reads its vertices from a uniform
+/// texel buffer (`Buffer` SRV).
+pub fn find_vertex(dir: Option<&Path>) -> Result<Option<Vertex>> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let mut containers: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "dxil"))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+    };
+    containers.sort();
+
+    for path in containers {
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let bytes = fs::read(&path).with_context(|| format!("reading {name}"))?;
+        let Ok(translation) = victory_dxil::translate(&bytes) else {
+            continue;
+        };
+        if translation.stage != Stage::Vertex {
+            continue;
+        }
+        let Ok(reflected) = victory_gpu::vulkan::reflect::module(&translation.words) else {
+            continue;
+        };
+        let binds_texels = reflected.bindings.iter().any(|b| {
+            matches!(
+                b.kind,
+                victory_gpu::vulkan::reflect::Kind::SampledTexelBuffer
+                    | victory_gpu::vulkan::reflect::Kind::StorageTexelBuffer
+            )
+        });
+        if binds_texels {
+            tracing::info!(
+                shader = %name,
+                stage = ?translation.stage,
+                bindings = reflected.bindings.len(),
+                words = translation.words.len(),
+                "the title's vertex shader runs"
+            );
+            return Ok(Some(Vertex { name, translation }));
+        }
+    }
+    Ok(None)
+}
+
 /// Every container in `dir` a pipeline can be built around.
 ///
 /// Nothing there is not a failure: the host falls back to the shader it ships
