@@ -25,6 +25,9 @@ use victory_pe::ImageInfo;
 /// Upper safety ceiling for reading a PE executable into `ImageInfo::parse`.
 const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
 static POST_GI_TRACE: AtomicU32 = AtomicU32::new(0);
+/// Conversions traced after startup, so the path's source bytes are visible
+/// without turning every `MultiByteToWideChar` into a log line.
+static CONV_TRACE: AtomicU32 = AtomicU32::new(160);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SEEN_WINMAIN: std::sync::OnceLock<Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
 
@@ -312,11 +315,36 @@ fn dispatch_hle_and_spawn_threads(
                 .lock()
                 .map(|mut s| s.insert(import_id))
                 .unwrap_or(false);
-        if hle.call_count <= 64 || first_unimpl || first_winmain || traced || heartbeat || (is_milestone && hle.call_count <= 200_000) {
+        // Path-taking calls always print: the open that stops the session is one
+        // of them, and the bytes it received are what the next patch needs.
+        let conv = matches!(
+            entry.symbol.as_str(),
+            "MultiByteToWideChar" | "WideCharToMultiByte"
+        );
+        let conv_trace = conv
+            && hle.call_count > 36_100
+            && CONV_TRACE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+                .is_ok();
+        let path_api = conv_trace
+            || matches!(
+                entry.symbol.as_str(),
+                "CreateFileA"
+                    | "CreateFileW"
+                    | "CreateFile2"
+                    | "GetFileAttributesA"
+                    | "GetFileAttributesW"
+                    | "GetFileAttributesExW"
+                    | "FindFirstFileW"
+                    | "FindFirstFileExW"
+            );
+        if hle.call_count <= 64 || first_unimpl || first_winmain || traced || path_api || heartbeat || (is_milestone && hle.call_count <= 200_000) {
             let tag = if is_unimpl {
                 "UNIMPL"
             } else if is_milestone && hle.call_count > 64 {
                 "MILESTONE"
+            } else if path_api {
+                "PATH"
             } else if traced && hle.call_count > 64 {
                 "TRACE"
             } else if first_winmain {
@@ -332,12 +360,8 @@ fn dispatch_hle_and_spawn_threads(
                 let s1 = hle.read_cstr_pub(args.rcx, 64);
                 let s2 = hle.read_cstr_pub(args.rdx, 64);
                 format!(" s1={s1:?} s2={s2:?} n={}", args.r8)
-            } else if matches!(entry.symbol.as_str(), "CreateFileW" | "CreateFile2" | "GetFileAttributesW" | "GetFileAttributesExW" | "FindFirstFileW" | "FindFirstFileExW") {
-                let p = hle.vm.read_utf16_z(args.rcx, 256).unwrap_or_default();
-                format!(" path={p:?}")
-            } else if entry.symbol == "CreateFileA" {
-                let p = hle.read_cstr_pub(args.rcx, 256);
-                format!(" path={p:?}")
+            } else if path_api {
+                format!(" {}", hle.path_note)
             } else if entry.symbol == "QueryApiImpl" && args.rcx != 0 {
                 let mut g = [0u8; 16];
                 if hle.vm.read_bytes(args.rcx, &mut g).is_ok() {

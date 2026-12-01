@@ -90,6 +90,10 @@ pub struct HleDispatcher {
     pub pending_threads: VecDeque<PendingThread>,
     pub resumed_threads: HashSet<u64>,
     pub active_threads: u32,
+    /// Diagnostic for the last path-taking call: raw guest bytes, decoded text
+    /// and the host path the mount resolved, or the error it did not. The
+    /// Android guest session prints it beside the call in `vixemu.log`.
+    pub path_note: String,
     start_time: Instant,
     last_error: u32,
     next_thread_handle: u64,
@@ -130,6 +134,7 @@ impl HleDispatcher {
             pending_threads: VecDeque::new(),
             resumed_threads: HashSet::new(),
             active_threads: 1,
+            path_note: String::new(),
             start_time: Instant::now(),
             last_error: 0,
             next_thread_handle: 0x0000_0004_0000_0001,
@@ -186,6 +191,61 @@ impl HleDispatcher {
             out.push(b[0]);
         }
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Hex of up to 48 guest bytes at `va`, so a path a title hands us can be
+    /// read as stored instead of after a lossy decode.
+    fn hex_bytes(&self, va: u64, bytes: usize) -> String {
+        let count = bytes.min(48);
+        if count == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; count];
+        if self.vm.read_bytes(va, &mut buf).is_err() {
+            return "<unreadable>".to_owned();
+        }
+        let mut out = String::with_capacity(count * 2);
+        for b in &buf {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
+    }
+
+    /// Hex of the UTF-16 code units at `va`, low byte first, exactly as a
+    /// `CreateFileW` argument holds them.
+    fn hex_units(&self, va: u64, units: usize) -> String {
+        let mut out = String::new();
+        for i in 0..units.min(40) {
+            let mut b = [0u8; 2];
+            if self.vm.read_bytes(va + (i as u64) * 2, &mut b).is_err() {
+                break;
+            }
+            out.push_str(&format!("{:02x}{:02x}", b[0], b[1]));
+        }
+        out
+    }
+
+    /// Records what one path-taking call actually received: the raw bytes, the
+    /// text they decode to, and the host path (or the error) the mount produced.
+    fn note_path(
+        &mut self,
+        api: &str,
+        va: u64,
+        wide: bool,
+        text: &str,
+        resolved: &Result<PathBuf, std::io::Error>,
+    ) {
+        let raw = if wide {
+            self.hex_units(va, 40)
+        } else {
+            self.hex_bytes(va, 40)
+        };
+        let host = match resolved {
+            Ok(path) => path.display().to_string(),
+            Err(error) => format!("<{error}>"),
+        };
+        self.path_note =
+            format!("api={api} va={va:#x} wide={wide} hex={raw} str={text:?} host={host}");
     }
 
     fn write_find_data_w(&mut self, dst_va: u64, name: &str, is_dir: bool, size: u64) {
@@ -1065,6 +1125,27 @@ impl HleDispatcher {
                 if src_va == 0 || cb_mb == 0 {
                     return HleOutcome::Return(0);
                 }
+                let preview = if cb_mb < 0 {
+                    48
+                } else {
+                    (cb_mb as usize).min(48)
+                };
+                let mut raw = vec![0u8; preview];
+                let raw_ok = preview > 0 && self.vm.read_bytes(src_va, &mut raw).is_ok();
+                self.path_note = format!(
+                    "api=MultiByteToWideChar cp={} cb={} src={:#x} utf8={} hex={}",
+                    args.rcx,
+                    cb_mb,
+                    src_va,
+                    if !raw_ok {
+                        "?"
+                    } else if std::str::from_utf8(&raw).is_ok() {
+                        "ok"
+                    } else {
+                        "bad"
+                    },
+                    self.hex_bytes(src_va, preview),
+                );
                 let input_str = if cb_mb < 0 {
                     let mut s = self.read_cstr(src_va, 65536);
                     s.push('\0');
@@ -1078,6 +1159,8 @@ impl HleDispatcher {
                     String::from_utf8_lossy(&buf).into_owned()
                 };
                 let utf16: Vec<u16> = input_str.encode_utf16().collect();
+                self.path_note
+                    .push_str(&format!(" out_units={}", utf16.len()));
                 if cch_wc <= 0 || dst_va == 0 {
                     return HleOutcome::Return(utf16.len() as u64);
                 }
@@ -1101,6 +1184,13 @@ impl HleDispatcher {
                 if src_va == 0 || cch_wc == 0 {
                     return HleOutcome::Return(0);
                 }
+                self.path_note = format!(
+                    "api=WideCharToMultiByte cp={} cch={} src={:#x} hex={}",
+                    args.rcx,
+                    cch_wc,
+                    src_va,
+                    self.hex_units(src_va, 40)
+                );
                 let input_str = if cch_wc < 0 {
                     let mut s = self.vm.read_utf16_z(src_va, 65536).unwrap_or_default();
                     s.push('\0');
@@ -1654,7 +1744,9 @@ impl HleDispatcher {
             // --- File I/O (zero-copy pread on G:\) ---
             "CreateFileA" => {
                 let path_str = self.read_cstr(args.rcx, 512);
-                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                let resolved = self.mount.resolve(&path_str);
+                self.note_path(symbol, args.rcx, false, &path_str, &resolved);
+                let Ok(host_path) = resolved else {
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 match self.files.open(&host_path) {
@@ -1662,14 +1754,20 @@ impl HleDispatcher {
                         self.file_offsets.insert(handle, 0);
                         HleOutcome::Return(handle)
                     }
-                    Err(_) => HleOutcome::Return(INVALID_HANDLE_VALUE),
+                    Err(error) => {
+                        self.path_note.push_str(&format!(" open=<{error}>"));
+                        HleOutcome::Return(INVALID_HANDLE_VALUE)
+                    }
                 }
             }
             "CreateFileW" | "CreateFile2" => {
                 let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    self.path_note = format!("api={symbol} va={:#x} <unreadable>", args.rcx);
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
-                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                let resolved = self.mount.resolve(&path_str);
+                self.note_path(symbol, args.rcx, true, &path_str, &resolved);
+                let Ok(host_path) = resolved else {
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 match self.files.open(&host_path) {
@@ -1677,7 +1775,10 @@ impl HleDispatcher {
                         self.file_offsets.insert(handle, 0);
                         HleOutcome::Return(handle)
                     }
-                    Err(_) => HleOutcome::Return(INVALID_HANDLE_VALUE),
+                    Err(error) => {
+                        self.path_note.push_str(&format!(" open=<{error}>"));
+                        HleOutcome::Return(INVALID_HANDLE_VALUE)
+                    }
                 }
             }
             "ReadFile" => {
@@ -1735,44 +1836,78 @@ impl HleDispatcher {
             }
             "GetFileAttributesA" => {
                 let path_str = self.read_cstr(args.rcx, 512);
+                let resolved = self.mount.resolve(&path_str);
+                self.note_path(symbol, args.rcx, false, &path_str, &resolved);
                 if path_str.contains('\u{FFFD}') {
+                    self.path_note.push_str(" fffd=<bypass>");
                     return HleOutcome::Return(FILE_ATTRIBUTE_NORMAL);
                 }
-                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                let Ok(host_path) = resolved else {
                     return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
                 };
                 match std::fs::metadata(&host_path) {
-                    Ok(m) if m.is_dir() => HleOutcome::Return(FILE_ATTRIBUTE_DIRECTORY),
-                    Ok(_) => HleOutcome::Return(FILE_ATTRIBUTE_NORMAL),
-                    Err(_) => HleOutcome::Return(INVALID_FILE_ATTRIBUTES),
+                    Ok(m) if m.is_dir() => {
+                        self.path_note.push_str(" meta=dir");
+                        HleOutcome::Return(FILE_ATTRIBUTE_DIRECTORY)
+                    }
+                    Ok(_) => {
+                        self.path_note.push_str(" meta=file");
+                        HleOutcome::Return(FILE_ATTRIBUTE_NORMAL)
+                    }
+                    Err(error) => {
+                        self.path_note.push_str(&format!(" meta=<{error}>"));
+                        HleOutcome::Return(INVALID_FILE_ATTRIBUTES)
+                    }
                 }
             }
             "GetFileAttributesW" => {
                 let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    self.path_note = format!("api={symbol} va={:#x} <unreadable>", args.rcx);
                     return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
                 };
+                let resolved = self.mount.resolve(&path_str);
+                self.note_path(symbol, args.rcx, true, &path_str, &resolved);
                 if path_str.contains('\u{FFFD}') {
+                    self.path_note.push_str(" fffd=<bypass>");
                     return HleOutcome::Return(FILE_ATTRIBUTE_NORMAL);
                 }
-                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                let Ok(host_path) = resolved else {
                     return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
                 };
                 match std::fs::metadata(&host_path) {
-                    Ok(m) if m.is_dir() => HleOutcome::Return(FILE_ATTRIBUTE_DIRECTORY),
-                    Ok(_) => HleOutcome::Return(FILE_ATTRIBUTE_NORMAL),
-                    Err(_) => HleOutcome::Return(INVALID_FILE_ATTRIBUTES),
+                    Ok(m) if m.is_dir() => {
+                        self.path_note.push_str(" meta=dir");
+                        HleOutcome::Return(FILE_ATTRIBUTE_DIRECTORY)
+                    }
+                    Ok(_) => {
+                        self.path_note.push_str(" meta=file");
+                        HleOutcome::Return(FILE_ATTRIBUTE_NORMAL)
+                    }
+                    Err(error) => {
+                        self.path_note.push_str(&format!(" meta=<{error}>"));
+                        HleOutcome::Return(INVALID_FILE_ATTRIBUTES)
+                    }
                 }
             }
             "GetFileAttributesExW" => {
                 let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    self.path_note = format!("api={symbol} va={:#x} <unreadable>", args.rcx);
                     return HleOutcome::Return(0);
                 };
-                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                let resolved = self.mount.resolve(&path_str);
+                self.note_path(symbol, args.rcx, true, &path_str, &resolved);
+                let Ok(host_path) = resolved else {
                     return HleOutcome::Return(0);
                 };
                 let Ok(meta) = std::fs::metadata(&host_path) else {
+                    self.path_note.push_str(" meta=<none>");
                     return HleOutcome::Return(0);
                 };
+                self.path_note.push_str(if meta.is_dir() {
+                    " meta=dir"
+                } else {
+                    " meta=file"
+                });
                 if args.r8 != 0 {
                     let attrs = if meta.is_dir() {
                         FILE_ATTRIBUTE_DIRECTORY as u32
@@ -1788,6 +1923,7 @@ impl HleDispatcher {
             }
             "FindFirstFileW" | "FindFirstFileExW" => {
                 let Ok(pattern) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    self.path_note = format!("api={symbol} va={:#x} <unreadable>", args.rcx);
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 let trimmed = pattern
@@ -1795,11 +1931,14 @@ impl HleDispatcher {
                     .trim_end_matches('.')
                     .trim_end_matches('*')
                     .trim_end_matches('\\');
-                let dir_path: PathBuf = match self.mount.resolve(trimmed) {
-                    Ok(p) => p,
-                    Err(_) => return HleOutcome::Return(INVALID_HANDLE_VALUE),
+                let resolved = self.mount.resolve(trimmed);
+                self.note_path(symbol, args.rcx, true, &pattern, &resolved);
+                self.path_note.push_str(&format!(" trimmed={trimmed:?}"));
+                let Ok(dir_path) = resolved else {
+                    return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 let Ok(rd) = std::fs::read_dir(&dir_path) else {
+                    self.path_note.push_str(" dir=<none>");
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 let mut entries = Vec::new();
