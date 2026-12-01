@@ -448,8 +448,27 @@ fn dispatch_hle_and_spawn_threads(
                     String::new()
                 };
                 let locals = hle.hex_window_pub(cpu.rsp + 8, 0, 64);
+                // The append is a strcat_s into the path buffer whose source
+                // string lives in the caller's frame, so each frame slot that
+                // holds a readable pointer is shown with the bytes it points at.
+                let mut ptrs = String::new();
+                for i in 0..10u64 {
+                    let mut q = [0u8; 8];
+                    if hle.vm.read_bytes(cpu.rsp + 8 + i * 8, &mut q).is_err() {
+                        break;
+                    }
+                    let v = u64::from_le_bytes(q);
+                    if v <= 0x1_0000 {
+                        continue;
+                    }
+                    let peek = hle.hex_bytes_pub(v, 16);
+                    if peek.is_empty() || peek.starts_with('<') {
+                        continue;
+                    }
+                    ptrs.push_str(&format!(" p{i}={v:#x}:{peek}"));
+                }
                 format!(
-                    " ret={} code={code} locals={locals} buf={}",
+                    " ret={} code={code} locals={locals} ptrs={ptrs} buf={}",
                     hle.addr_label(ret_va),
                     hle.hex_bytes_pub(args.rcx, 32)
                 )
