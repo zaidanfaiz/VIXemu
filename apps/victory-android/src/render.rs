@@ -1012,6 +1012,14 @@ unsafe fn build_swapchain(
     .find(|mode| supported.contains(*mode))
     .ok_or_else(|| anyhow!("the surface supports no composite alpha mode"))?;
 
+    let pre_transform = if caps
+        .supported_transforms
+        .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+    {
+        vk::SurfaceTransformFlagsKHR::IDENTITY
+    } else {
+        caps.current_transform
+    };
     let render_pass = unsafe { create_render_pass(device, format.format)? };
     let create = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
@@ -1022,7 +1030,7 @@ unsafe fn build_swapchain(
         .image_array_layers(1)
         .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .pre_transform(caps.current_transform)
+        .pre_transform(pre_transform)
         .composite_alpha(composite_alpha)
         .present_mode(present_mode)
         .clipped(true);
@@ -1181,10 +1189,9 @@ unsafe fn record(
         unsafe { offscreen.record(device, command)? };
     }
 
-    // A slow pulse, so a screenshot or a recording shows frames arriving
-    // rather than a frozen first frame that looks the same either way.
-    let t = frame as f32 * 0.02;
-    let clear = [0.05 + 0.05 * t.sin(), 0.09, 0.12 + 0.05 * t.cos(), 1.0];
+    let _ = (frame, pipeline, pipeline_layout, descriptor_set, overlay);
+    // Clean deep OLED black canvas until the guest presents a real D3D12 frame.
+    let clear = [0.015, 0.018, 0.024, 1.0];
     let clears = [vk::ClearValue {
         color: vk::ClearColorValue { float32: clear },
     }];
@@ -1192,8 +1199,6 @@ unsafe fn record(
         offset: vk::Offset2D { x: 0, y: 0 },
         extent,
     };
-    // Dynamic state: the viewport is the window's, not the pipeline's, so a
-    // resize does not need a new pipeline.
     let viewport = vk::Viewport {
         x: 0.0,
         y: 0.0,
@@ -1209,30 +1214,8 @@ unsafe fn record(
         .clear_values(&clears);
     unsafe {
         device.cmd_begin_render_pass(command, &pass, vk::SubpassContents::INLINE);
-        device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
         device.cmd_set_viewport(command, 0, &[viewport]);
         device.cmd_set_scissor(command, 0, &[area]);
-        device.cmd_bind_descriptor_sets(
-            command,
-            vk::PipelineBindPoint::GRAPHICS,
-            pipeline_layout,
-            0,
-            &[descriptor_set],
-            &[],
-        );
-        device.cmd_draw(command, 3, 1, 0, 0);
-        if let Some(overlay) = overlay {
-            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, overlay.pipeline);
-            device.cmd_bind_descriptor_sets(
-                command,
-                vk::PipelineBindPoint::GRAPHICS,
-                overlay.layouts.pipeline,
-                0,
-                &[overlay.set],
-                &[],
-            );
-            device.cmd_draw(command, 3, 1, 0, 0);
-        }
         if let Some(hud) = hud.as_deref() {
             device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, hud.pipeline);
             device.cmd_bind_descriptor_sets(

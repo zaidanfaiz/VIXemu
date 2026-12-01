@@ -184,7 +184,7 @@ int32_t vixemu_fex_run_with_hle(
     g_active_cb = cb;
     g_active_userdata = userdata;
 
-    if (sigsetjmp(jmp_buf, 0) == 0) {
+    if (sigsetjmp(jmp_buf, 1) == 0) {
         handle->ctx->ExecuteThread(thread);
     }
 
@@ -235,12 +235,15 @@ extern "C" void __clear_cache(void* start, void* end) {
 #endif
 
 #if defined(__ANDROID__)
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <ucontext.h>
 #include <unistd.h>
+
+static std::atomic<int> g_native_crash_seen{0};
 
 static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
     uint64_t pc = 0;
@@ -252,27 +255,59 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
     uint64_t addr = info ? reinterpret_cast<uint64_t>(info->si_addr) : 0;
     Dl_info dli{};
     const char* sym = (pc && dladdr(reinterpret_cast<void*>(pc), &dli) && dli.dli_sname) ? dli.dli_sname : "unknown";
-    char buf[512];
-    int n = snprintf(buf, sizeof(buf),
-        "[NATIVE CRASH] sig=%d pc=0x%llx addr=0x%llx sym=%s\n",
-        sig,
-        static_cast<unsigned long long>(pc),
-        static_cast<unsigned long long>(addr),
-        sym);
-    if (n > 0) {
-        int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd >= 0) {
-            (void)write(fd, buf, static_cast<size_t>(n));
-            close(fd);
+
+    // If this fault happened while running guest code inside FEXCore, log it ONCE
+    // and cleanly unwind back to Rust via siglongjmp instead of crashing or looping.
+    if (g_exit_jmp != nullptr) {
+        uint64_t grip = g_active_ctx ? g_active_ctx->rip : 0;
+        uint64_t grsp = g_active_ctx ? g_active_ctx->rsp : 0;
+        char buf[512];
+        int n = snprintf(buf, sizeof(buf),
+            "[GUEST FAULT] sig=%d pc=0x%llx addr=0x%llx guest_rip=0x%llx guest_rsp=0x%llx sym=%s\n",
+            sig,
+            static_cast<unsigned long long>(pc),
+            static_cast<unsigned long long>(addr),
+            static_cast<unsigned long long>(grip),
+            static_cast<unsigned long long>(grsp),
+            sym);
+        if (n > 0) {
+            int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) {
+                (void)write(fd, buf, static_cast<size_t>(n));
+                close(fd);
+            }
+        }
+        g_exit_reason = VIXEMU_EXIT_FAULT;
+        sigjmp_buf* jmp = g_exit_jmp;
+        g_exit_jmp = nullptr;
+        siglongjmp(*jmp, 2);
+    }
+
+    // Non-guest native crash: log once and terminate cleanly so ART sigchain cannot loop.
+    if (g_native_crash_seen.fetch_add(1) == 0) {
+        char buf[512];
+        int n = snprintf(buf, sizeof(buf),
+            "[NATIVE CRASH] sig=%d pc=0x%llx addr=0x%llx sym=%s\n",
+            sig,
+            static_cast<unsigned long long>(pc),
+            static_cast<unsigned long long>(addr),
+            sym);
+        if (n > 0) {
+            int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) {
+                (void)write(fd, buf, static_cast<size_t>(n));
+                close(fd);
+            }
         }
     }
+    _exit(128 + sig);
 }
 
 __attribute__((constructor(101)))
 static void vixemu_install_crash_logger() {
     struct sigaction sa{};
     sa.sa_sigaction = vixemu_crash_handler;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGILL, &sa, nullptr);
