@@ -2,22 +2,32 @@
 //!
 //! Connects `victory-pe` (PE32+ parsing), `victory-hle::android_mem` (4 KiB
 //! guest virtual memory), Win64 import trampolines, per-thread TEB/TLS layouts,
-//! and the FEXCore JIT execution hook.
+//! built-in x86-64 PE32+ self-test, and the FEXCore JIT execution bridge.
 
 pub mod fex;
 pub mod pe_map;
+pub mod selftest;
 pub mod teb;
 pub mod trampoline;
 
-pub use fex::{CpuContext, ExitReason, FexConfig, JitBackend, REQUIRED_PAGE_SIZE, StubFexBackend, create_backend, has_native_fexcore};
-pub use pe_map::{MappedImage, MappedImportSlot, MappedSection, map_image, section_protect};
+pub use fex::{
+    CpuContext, ExitReason, FexConfig, HleStep, JitBackend, REQUIRED_PAGE_SIZE, StubFexBackend,
+    create_backend, has_native_fexcore,
+};
+pub use pe_map::{
+    MappedImage, MappedImportSlot, MappedSection, load_image_bytes, map_image, section_protect,
+};
+pub use selftest::build_selftest_pe;
 pub use teb::{DEFAULT_STACK_BYTES, GuestThread, MAX_GUEST_THREADS, TebOffsets, ThreadPool};
-pub use trampoline::{STUB_STRIDE, TrampolineEntry, TrampolineTable, Win64Args};
+pub use trampoline::{STUB_STRIDE, TrampolineEntry, TrampolineTable, Win64Args, encode_stub};
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
+    use victory_gpu::vulkan::Budget;
+    use victory_hle::android_dispatch::{HleCallArgs, HleDispatcher, HleOutcome};
+    use victory_hle::android_io::IoBudget;
     use victory_hle::android_mem::{PAGE_SIZE, Protect, VirtualMemory, VmBudget};
     use victory_pe::{ImageInfo, ImportEntry, ImportModule, ImportSymbol, MACHINE_AMD64, SectionInfo};
 
@@ -77,15 +87,54 @@ mod tests {
         let stub_va = tramps
             .register(&mapped.import_slots[0].dll, &mapped.import_slots[0].symbol, true)
             .unwrap();
+        tramps.emit_stubs(&mut vm).unwrap();
         assert_ne!(stub_va, 0);
         assert_eq!(tramps.lookup(stub_va).unwrap().symbol, "D3D12CreateDevice");
+        let mut stub_bytes = [0u8; 16];
+        vm.read_bytes(stub_va, &mut stub_bytes).unwrap();
+        assert_eq!(stub_bytes, encode_stub(0));
 
         let mut threads = ThreadPool::new();
         let t = threads.spawn(&mut vm, DEFAULT_STACK_BYTES).unwrap();
         assert_eq!(t.initial_rsp % 16, 0);
-        assert!(vm.query(t.teb_va).is_some());
+        assert_eq!(vm.read_u64(t.teb_va + TebOffsets::SELF_PTR).unwrap(), t.teb_va);
+        assert_eq!(vm.read_u64(t.teb_va + TebOffsets::THREAD_ID).unwrap(), u64::from(t.tid));
         threads.exit(t.tid, &mut vm).unwrap();
         assert_eq!(threads.active_count(), 0);
+    }
+
+    #[test]
+    fn selftest_pe_parses_loads_patches_iat_and_dispatches_hle() {
+        let bytes = build_selftest_pe();
+        let info = ImageInfo::parse(&bytes).expect("selftest PE32+ must parse cleanly");
+        assert_eq!(info.entry_rva, 0x1000);
+        assert_eq!(info.imports.len(), 1);
+        assert_eq!(info.imports[0].entries.len(), 3);
+
+        let mut hle = HleDispatcher::new(VmBudget::fixture(), IoBudget::fixture(), Budget::fixture());
+        let mapped = map_image(&info, &mut hle.vm).unwrap();
+        let mut tramps = TrampolineTable::new(&mut hle.vm, 1).unwrap();
+        for slot in &mapped.import_slots {
+            tramps.register(&slot.dll, &slot.symbol, true).unwrap();
+        }
+        tramps.emit_stubs(&mut hle.vm).unwrap();
+
+        let (_relocs, patched) = load_image_bytes(&bytes, &mapped, &mut hle.vm, &tramps).unwrap();
+        assert_eq!(patched, 3);
+
+        // Verify entry instruction bytes copied into guest memory (`sub rsp, 0x28`).
+        let mut entry_bytes = [0u8; 4];
+        hle.vm.read_bytes(mapped.entry_va, &mut entry_bytes).unwrap();
+        assert_eq!(entry_bytes, [0x48, 0x83, 0xEC, 0x28]);
+
+        // Verify IAT slot 0 points to trampoline 0 and dispatches GetCurrentThreadId.
+        let iat0_va = hle.vm.read_u64(mapped.import_slots[0].iat_va).unwrap();
+        let entry0 = tramps.lookup(iat0_va).unwrap();
+        assert_eq!(entry0.symbol, "GetCurrentThreadId");
+        assert_eq!(
+            hle.dispatch(&entry0.dll, &entry0.symbol, HleCallArgs::default()),
+            HleOutcome::Return(1)
+        );
     }
 
     #[test]

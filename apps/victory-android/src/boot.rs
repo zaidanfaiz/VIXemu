@@ -66,6 +66,14 @@ pub fn launcher_config() -> PathBuf {
         .map_or_else(|| PathBuf::from("/data/local/tmp/launcher.cfg"), |paths| paths.data.join("launcher.cfg"))
 }
 
+/// Persistent runtime log file readable and downloadable from `LauncherActivity`:
+/// `<app files>/victory/vixemu.log`.
+pub fn runtime_log() -> PathBuf {
+    PATHS
+        .get()
+        .map_or_else(|| PathBuf::from("/data/local/tmp/vixemu.log"), |paths| paths.data.join("vixemu.log"))
+}
+
 /// The cache root for this process: `<app files>/victory/cache`.
 pub fn cache_dir() -> &'static Path {
     PATHS

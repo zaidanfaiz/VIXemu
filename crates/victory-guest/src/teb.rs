@@ -83,6 +83,15 @@ impl ThreadPool {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("guest thread ID overflow"))?;
 
+        // Populate Win64 NT_TIB / TEB fields in guest memory so `gs:[0x30]`
+        // (self-pointer), stack bounds, and thread ID work natively in FEXCore.
+        vm.write_u64(teb_va + TebOffsets::STACK_BASE, stack_base)?;
+        vm.write_u64(teb_va + TebOffsets::STACK_LIMIT, stack_limit)?;
+        vm.write_u64(teb_va + TebOffsets::SELF_PTR, teb_va)?;
+        vm.write_u64(teb_va + TebOffsets::PROCESS_ID, 0x1000)?;
+        vm.write_u64(teb_va + TebOffsets::THREAD_ID, u64::from(tid))?;
+        vm.write_u64(teb_va + TebOffsets::TLS_ARRAY_PTR, tls_va)?;
+
         let thread = GuestThread {
             tid,
             teb_va,

@@ -41,8 +41,16 @@ enum VixemuFexExit {
     VIXEMU_EXIT_NOT_ATTACHED = 4,
 };
 
+typedef int32_t (*VixemuHleCallback)(void* userdata, uint32_t import_id, VixemuCpuContext* ctx);
+
 VixemuFexHandle* vixemu_fex_create(uint32_t page_size, int32_t multiblock, const char* cache_dir);
 int32_t vixemu_fex_run(VixemuFexHandle* handle, VixemuCpuContext* ctx);
+int32_t vixemu_fex_run_with_hle(
+    VixemuFexHandle* handle,
+    VixemuCpuContext* ctx,
+    VixemuHleCallback cb,
+    void* userdata
+);
 void vixemu_fex_destroy(VixemuFexHandle* handle);
 
 #ifdef __cplusplus

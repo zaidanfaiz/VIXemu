@@ -125,8 +125,9 @@ impl Host {
                     &boot::launcher_config(),
                     &boot::titles_dir(),
                     boot::cache_dir(),
+                    &boot::runtime_log(),
                 );
-                tracing::info!(status = %session.status_tag, "guest session initialized");
+                tracing::info!(status = %session.current_status(), "guest session initialized");
                 self.guest = Some(session);
                 self.renderer = Some(renderer);
                 self.window = Some(window);
@@ -139,6 +140,13 @@ impl Host {
     }
 
     fn tick(&mut self) {
+        if let Some(guest) = self.guest.as_mut() {
+            let latest = guest.current_status();
+            if latest != guest.status_tag {
+                tracing::info!(status = %latest, "guest status updated");
+                guest.status_tag = latest;
+            }
+        }
         if self.resized
             && let Some(renderer) = self.renderer.as_mut()
             && let Some(window) = &self.window

@@ -30,10 +30,26 @@ impl Win64Args {
 /// One registered import trampoline entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrampolineEntry {
+    pub id: u32,
     pub stub_va: u64,
     pub dll: String,
     pub symbol: String,
     pub implemented: bool,
+}
+
+/// Encodes a 16-byte x86-64 HLE trap stub:
+/// `mov r11d, <id>; syscall; ret; nop*7`.
+///
+/// `r11` is volatile in the Win64 ABI and never carries function arguments,
+/// leaving `rcx`, `rdx`, `r8`, `r9`, `xmm0..3`, and `[rsp+0x28..]` untouched.
+pub fn encode_stub(id: u32) -> [u8; 16] {
+    let b = id.to_le_bytes();
+    [
+        0x41, 0xBB, b[0], b[1], b[2], b[3], // mov r11d, id
+        0x0F, 0x05, // syscall
+        0xC3, // ret
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    ]
 }
 
 /// Allocates non-null 16-byte guest trampoline addresses inside a committed
@@ -41,7 +57,8 @@ pub struct TrampolineEntry {
 pub struct TrampolineTable {
     page_base: u64,
     capacity: usize,
-    by_va: HashMap<u64, TrampolineEntry>,
+    entries: Vec<TrampolineEntry>,
+    by_va: HashMap<u64, usize>,
     by_name: HashMap<(String, String), u64>,
 }
 
@@ -54,12 +71,13 @@ impl TrampolineTable {
         let size = pages
             .checked_mul(PAGE_SIZE)
             .ok_or_else(|| anyhow::anyhow!("trampoline table size overflow"))?;
-        let base = vm.reserve(None, size, Protect::ExecuteRead)?;
-        vm.commit(base, size, Protect::ExecuteRead)?;
+        let base = vm.reserve(None, size, Protect::ReadWrite)?;
+        vm.commit(base, size, Protect::ReadWrite)?;
         let capacity = (size / STUB_STRIDE) as usize;
         Ok(Self {
             page_base: base,
             capacity,
+            entries: Vec::new(),
             by_va: HashMap::new(),
             by_name: HashMap::new(),
         })
@@ -70,11 +88,11 @@ impl TrampolineTable {
     }
 
     pub fn len(&self) -> usize {
-        self.by_va.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_va.is_empty()
+        self.entries.is_empty()
     }
 
     /// Registers `(dll, symbol)` and returns its non-null guest trampoline VA.
@@ -83,7 +101,7 @@ impl TrampolineTable {
         if let Some(&existing) = self.by_name.get(&key) {
             return Ok(existing);
         }
-        let idx = self.by_va.len();
+        let idx = self.entries.len();
         if idx >= self.capacity {
             bail!(
                 "trampoline table full ({} entries); allocate more pages",
@@ -92,17 +110,40 @@ impl TrampolineTable {
         }
         let stub_va = self.page_base + (idx as u64) * STUB_STRIDE;
         let entry = TrampolineEntry {
+            id: idx as u32,
             stub_va,
             dll: dll.to_owned(),
             symbol: symbol.to_owned(),
             implemented,
         };
-        self.by_va.insert(stub_va, entry);
+        self.entries.push(entry);
+        self.by_va.insert(stub_va, idx);
         self.by_name.insert(key, stub_va);
         Ok(stub_va)
     }
 
+    /// Writes executable x86-64 trap stubs into guest memory for all registered
+    /// entries and switches the stub page to `ExecuteRead`.
+    pub fn emit_stubs(&self, vm: &mut VirtualMemory) -> Result<()> {
+        for entry in &self.entries {
+            let code = encode_stub(entry.id);
+            vm.write_bytes(entry.stub_va, &code)?;
+        }
+        let _ = vm.protect(self.page_base, Protect::ExecuteRead)?;
+        Ok(())
+    }
+
     pub fn lookup(&self, stub_va: u64) -> Option<&TrampolineEntry> {
-        self.by_va.get(&stub_va)
+        let &idx = self.by_va.get(&stub_va)?;
+        self.entries.get(idx)
+    }
+
+    pub fn lookup_by_id(&self, id: u32) -> Option<&TrampolineEntry> {
+        self.entries.get(id as usize)
+    }
+
+    pub fn lookup_va(&self, dll: &str, symbol: &str) -> Option<u64> {
+        let key = (dll.to_ascii_lowercase(), symbol.to_owned());
+        self.by_name.get(&key).copied()
     }
 }

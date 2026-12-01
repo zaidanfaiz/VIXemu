@@ -3,11 +3,15 @@ package com.victory.android;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.NativeActivity;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -16,16 +20,22 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.StatFs;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.system.Os;
 import android.system.OsConstants;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
+import android.view.ViewOutlineProvider;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -35,34 +45,56 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * VIXemu Modern Console Launcher GUI.
+ * VIXemu Console Game Launcher.
  *
- * Features a console-style left navigation rail (Library, Drivers, Device),
- * a gradient hero banner with live game readiness verdict, zero-copy game
- * folder library (.exe + assets/.rpf mounted as G:\), Turnip/Adreno GPU driver
- * manager, and real hardware spec telemetry with visual progress bars.
+ * Clean dark-surface game launcher with three top-level tabs:
+ * - Games: Hero showcase + cover-art library pulling real artwork directly from
+ *   each game folder (zero-copy G:\ mount, no multi-GB copies).
+ * - Settings: GPU driver selector, FEXCore JIT options, storage access, and
+ *   in-app runtime log viewer with one-tap export to Android Downloads.
+ * - About: Build details, live device hardware readout, and project links.
  */
 public class LauncherActivity extends Activity {
 
     private static final int REQ_PICK_GAME_FOLDER = 1001;
     private static final int REQ_PICK_DRIVER = 1002;
+    private static final int REQ_EXPORT_LOG_DOC = 1003;
     private static final String SYSTEM_DRIVER = "System Adreno Vulkan (Default)";
+    private static final String GITHUB_URL = "https://github.com/zaidanfaiz/VIXemu";
 
-    private enum Tab { LIBRARY, DRIVERS, DEVICE }
+    // Palette — restrained obsidian/slate console UI
+    private static final int COL_BG = 0xFF0B0D12;
+    private static final int COL_SURFACE = 0xFF12161F;
+    private static final int COL_CARD = 0xFF171C27;
+    private static final int COL_CARD_ACTIVE = 0xFF1D2433;
+    private static final int COL_BORDER = 0xFF252D3D;
+    private static final int COL_ACCENT = 0xFF3B82F6;
+    private static final int COL_PLAY = 0xFF10B981;
+    private static final int COL_TEXT = 0xFFF3F5F9;
+    private static final int COL_SUBTEXT = 0xFF94A3B8;
+    private static final int COL_MUTED = 0xFF64748B;
+    private static final int COL_WARN = 0xFFF59E0B;
+
+    private enum Tab { GAMES, SETTINGS, ABOUT }
 
     private static class GameEntry {
         String title;
         File folder;
         File exe;
+        File coverImage;
         int assetCount;
         long exeBytes;
         boolean peValid;
@@ -72,18 +104,22 @@ public class LauncherActivity extends Activity {
     private File titlesDir;
     private File driversDir;
     private File configFile;
+    private File logFile;
 
-    private Tab currentTab = Tab.LIBRARY;
+    private Tab currentTab = Tab.GAMES;
     private final Set<String> registeredFolders = new LinkedHashSet<>();
+    private final Map<String, Bitmap> coverCache = new HashMap<>();
+
     private String selectedGameDir = "";
     private String selectedExePath = "";
     private String selectedDriver = SYSTEM_DRIVER;
+    private boolean fexMultiblock = true;
 
-    // UI containers
-    private LinearLayout navLibraryBtn;
-    private LinearLayout navDriversBtn;
-    private LinearLayout navDeviceBtn;
-    private LinearLayout mainContentArea;
+    // Navigation buttons + main body container
+    private TextView tabGamesBtn;
+    private TextView tabSettingsBtn;
+    private TextView tabAboutBtn;
+    private LinearLayout contentContainer;
 
     // Hardware telemetry
     private long pageSizeBytes;
@@ -94,7 +130,6 @@ public class LauncherActivity extends Activity {
     private int cpuCores;
     private String vulkanVersionStr;
     private int vulkanMajor;
-    private int vulkanMinor;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -104,6 +139,7 @@ public class LauncherActivity extends Activity {
         titlesDir = new File(victoryDir, "titles");
         driversDir = new File(victoryDir, "drivers");
         configFile = new File(victoryDir, "launcher.cfg");
+        logFile = new File(victoryDir, "vixemu.log");
         //noinspection ResultOfMethodCallIgnored
         titlesDir.mkdirs();
         //noinspection ResultOfMethodCallIgnored
@@ -122,671 +158,869 @@ public class LauncherActivity extends Activity {
         renderCurrentTab();
     }
 
-    private void probeHardwareSpecs() {
-        pageSizeBytes = Os.sysconf(OsConstants._SC_PAGESIZE);
-        cpuCores = Runtime.getRuntime().availableProcessors();
-
-        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-        if (am != null) {
-            am.getMemoryInfo(mi);
-            totalRamGb = mi.totalMem / (1024.0 * 1024.0 * 1024.0);
-            availRamGb = mi.availMem / (1024.0 * 1024.0 * 1024.0);
-        }
-
-        StatFs stat = new StatFs(Environment.getExternalStorageDirectory().getAbsolutePath());
-        totalStorageGb = (stat.getBlockCountLong() * stat.getBlockSizeLong())
-                / (1024.0 * 1024.0 * 1024.0);
-        freeStorageGb = (stat.getAvailableBlocksLong() * stat.getBlockSizeLong())
-                / (1024.0 * 1024.0 * 1024.0);
-
-        vulkanMajor = 1;
-        vulkanMinor = 0;
-        vulkanVersionStr = "1.0";
-        FeatureInfo[] features = getPackageManager().getSystemAvailableFeatures();
-        if (features != null) {
-            for (FeatureInfo f : features) {
-                if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name)) {
-                    int v = f.version;
-                    vulkanMajor = (v >> 22) & 0x3FF;
-                    vulkanMinor = (v >> 12) & 0x3FF;
-                    int patch = v & 0xFFF;
-                    vulkanVersionStr = String.format(Locale.US, "%d.%d.%d", vulkanMajor, vulkanMinor, patch);
-                    break;
-                }
-            }
-        }
-    }
+    // -------------------------------------------------------------------------
+    // Root shell: clean top navigation bar + scrollable main viewport
+    // -------------------------------------------------------------------------
 
     private View buildRootShell() {
-        LinearLayout shell = new LinearLayout(this);
-        shell.setOrientation(LinearLayout.HORIZONTAL);
-        shell.setBackgroundColor(Color.parseColor("#080B12"));
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(COL_BG);
 
-        // Left Console Navigation Rail
-        LinearLayout sidebar = new LinearLayout(this);
-        sidebar.setOrientation(LinearLayout.VERTICAL);
-        sidebar.setBackgroundColor(Color.parseColor("#0E1420"));
-        sidebar.setPadding(dp(14), dp(18), dp(14), dp(16));
-        sidebar.setLayoutParams(new LinearLayout.LayoutParams(dp(188), LinearLayout.LayoutParams.MATCH_PARENT));
+        // Top app bar
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundColor(COL_SURFACE);
+        topBar.setPadding(dp(20), dp(14), dp(20), dp(14));
 
-        TextView brand = new TextView(this);
-        brand.setText("VIXEMU");
-        brand.setTextColor(Color.parseColor("#F8FAFC"));
-        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
-        brand.setTypeface(Typeface.DEFAULT_BOLD);
-        sidebar.addView(brand);
+        // Brand mark
+        LinearLayout brand = new LinearLayout(this);
+        brand.setOrientation(LinearLayout.HORIZONTAL);
+        brand.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView tag = new TextView(this);
-        tag.setText("XBOX SERIES  |  ARM64");
-        tag.setTextColor(Color.parseColor("#60A5FA"));
-        tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
-        tag.setTypeface(Typeface.DEFAULT_BOLD);
-        tag.setPadding(0, dp(2), 0, dp(18));
-        sidebar.addView(tag);
+        View accentDot = new View(this);
+        accentDot.setBackground(roundedRect(COL_ACCENT, 0, dp(4)));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(10), dp(10));
+        dotLp.rightMargin = dp(10);
+        brand.addView(accentDot, dotLp);
 
-        navLibraryBtn = makeNavItem("LIBRARY", "Folder & Game", Tab.LIBRARY);
-        navDriversBtn = makeNavItem("DRIVERS", "Adreno / Turnip", Tab.DRIVERS);
-        navDeviceBtn = makeNavItem("SPEK HP", "Kesiapan & RAM", Tab.DEVICE);
-        sidebar.addView(navLibraryBtn);
-        sidebar.addView(navDriversBtn);
-        sidebar.addView(navDeviceBtn);
+        TextView brandName = new TextView(this);
+        brandName.setText("VIXemu");
+        brandName.setTextColor(COL_TEXT);
+        brandName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        brandName.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        brand.addView(brandName);
 
-        View flexSpacer = new View(this);
-        flexSpacer.setLayoutParams(new LinearLayout.LayoutParams(1, 0, 1f));
-        sidebar.addView(flexSpacer);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        topBar.addView(brand, brandLp);
 
-        // Quick readiness pill at bottom of sidebar
-        TextView miniSpec = new TextView(this);
-        boolean ok4k = (pageSizeBytes == 4096);
-        miniSpec.setText(String.format(
-                Locale.US,
-                "%s\n%.0f GB RAM  |  %s\nVulkan %s",
-                Build.MODEL,
-                totalRamGb,
-                ok4k ? "4K OK" : "16K ERR",
-                vulkanVersionStr
-        ));
-        miniSpec.setTextColor(Color.parseColor("#94A3B8"));
-        miniSpec.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        miniSpec.setPadding(dp(10), dp(10), dp(10), dp(10));
-        miniSpec.setBackground(makeRoundedBg("#131C2E", "#1E293B", 10));
-        sidebar.addView(miniSpec);
+        // Segmented top tabs: Games | Settings | About
+        LinearLayout tabStrip = new LinearLayout(this);
+        tabStrip.setOrientation(LinearLayout.HORIZONTAL);
+        tabStrip.setBackground(roundedRect(COL_BG, COL_BORDER, dp(10)));
+        tabStrip.setPadding(dp(4), dp(4), dp(4), dp(4));
 
-        shell.addView(sidebar);
+        tabGamesBtn = makeTopTab("Games", Tab.GAMES);
+        tabSettingsBtn = makeTopTab("Settings", Tab.SETTINGS);
+        tabAboutBtn = makeTopTab("About", Tab.ABOUT);
+        tabStrip.addView(tabGamesBtn);
+        tabStrip.addView(tabSettingsBtn);
+        tabStrip.addView(tabAboutBtn);
 
-        // Main scrollable content area
+        topBar.addView(tabStrip);
+        root.addView(topBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Hairline divider
+        View divider = new View(this);
+        divider.setBackgroundColor(COL_BORDER);
+        root.addView(divider, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
         ScrollView scroll = new ScrollView(this);
-        scroll.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         scroll.setFillViewport(true);
+        scroll.setBackgroundColor(COL_BG);
 
-        mainContentArea = new LinearLayout(this);
-        mainContentArea.setOrientation(LinearLayout.VERTICAL);
-        mainContentArea.setPadding(dp(22), dp(18), dp(22), dp(20));
-        scroll.addView(mainContentArea);
-        shell.addView(scroll);
+        contentContainer = new LinearLayout(this);
+        contentContainer.setOrientation(LinearLayout.VERTICAL);
+        contentContainer.setPadding(dp(20), dp(18), dp(20), dp(28));
+        scroll.addView(contentContainer, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        return shell;
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        return root;
     }
 
-    private LinearLayout makeNavItem(String title, String sub, Tab tab) {
-        LinearLayout item = new LinearLayout(this);
-        item.setOrientation(LinearLayout.VERTICAL);
-        item.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(8);
-        item.setLayoutParams(lp);
-
-        TextView t = new TextView(this);
-        t.setText(title);
-        t.setTextColor(Color.parseColor("#F1F5F9"));
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        item.addView(t);
-
-        TextView s = new TextView(this);
-        s.setText(sub);
-        s.setTextColor(Color.parseColor("#94A3B8"));
-        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        item.addView(s);
-
-        item.setOnClickListener(v -> {
-            currentTab = tab;
+    private TextView makeTopTab(String label, final Tab target) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        tv.setPadding(dp(16), dp(8), dp(16), dp(8));
+        tv.setGravity(Gravity.CENTER);
+        tv.setOnClickListener(v -> {
+            currentTab = target;
             renderCurrentTab();
         });
-        return item;
+        return tv;
     }
 
-    private void updateSidebarHighlight() {
-        styleNav(navLibraryBtn, currentTab == Tab.LIBRARY);
-        styleNav(navDriversBtn, currentTab == Tab.DRIVERS);
-        styleNav(navDeviceBtn, currentTab == Tab.DEVICE);
+    private void updateTabStyles() {
+        styleTab(tabGamesBtn, currentTab == Tab.GAMES);
+        styleTab(tabSettingsBtn, currentTab == Tab.SETTINGS);
+        styleTab(tabAboutBtn, currentTab == Tab.ABOUT);
     }
 
-    private void styleNav(LinearLayout item, boolean active) {
-        item.setBackground(makeRoundedBg(
-                active ? "#1D3557" : "#0E1420",
-                active ? "#3B82F6" : "#1E293B",
-                10));
+    private void styleTab(TextView tv, boolean active) {
+        tv.setBackground(active ? roundedRect(COL_CARD_ACTIVE, COL_BORDER, dp(7)) : null);
+        tv.setTextColor(active ? COL_TEXT : COL_SUBTEXT);
     }
 
     private void renderCurrentTab() {
-        updateSidebarHighlight();
-        mainContentArea.removeAllViews();
+        if (contentContainer == null) return;
+        updateTabStyles();
+        contentContainer.removeAllViews();
         switch (currentTab) {
-            case LIBRARY:
-                renderLibraryTab();
+            case GAMES:
+                renderGamesTab();
                 break;
-            case DRIVERS:
-                renderDriversTab();
+            case SETTINGS:
+                renderSettingsTab();
                 break;
-            case DEVICE:
-                renderDeviceTab();
+            case ABOUT:
+                renderAboutTab();
                 break;
         }
     }
 
-    private void renderLibraryTab() {
-        List<GameEntry> games = scanGameFolders();
-        GameEntry activeGame = findSelectedGame(games);
+    // -------------------------------------------------------------------------
+    // TAB 1: GAMES (Hero with folder artwork + Cover-art library shelf)
+    // -------------------------------------------------------------------------
 
-        // 1. Modern Gradient Hero Banner
-        LinearLayout hero = new LinearLayout(this);
-        hero.setOrientation(LinearLayout.HORIZONTAL);
-        hero.setGravity(Gravity.CENTER_VERTICAL);
-        hero.setPadding(dp(20), dp(18), dp(20), dp(18));
-        GradientDrawable heroBg = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                new int[]{Color.parseColor("#162544"), Color.parseColor("#1E1B4B"), Color.parseColor("#0F172A")});
-        heroBg.setCornerRadius(dp(16));
-        heroBg.setStroke(dp(1), Color.parseColor("#334155"));
-        hero.setBackground(heroBg);
+    private void renderGamesTab() {
+        List<GameEntry> games = scanGameLibrary();
+        GameEntry selected = resolveSelectedGame(games);
 
-        LinearLayout heroLeft = new LinearLayout(this);
-        heroLeft.setOrientation(LinearLayout.VERTICAL);
-        heroLeft.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        // Storage permission banner (only shown when needed on Android 11+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            LinearLayout permBar = new LinearLayout(this);
+            permBar.setOrientation(LinearLayout.HORIZONTAL);
+            permBar.setGravity(Gravity.CENTER_VERTICAL);
+            permBar.setBackground(roundedRect(0xFF1E1B16, 0xFF4A3B1F, dp(10)));
+            permBar.setPadding(dp(14), dp(10), dp(14), dp(10));
 
-        TextView pill = new TextView(this);
-        String verdictShort = computeShortVerdict();
-        pill.setText(verdictShort);
-        boolean ok = pageSizeBytes == 4096 && totalRamGb >= 11.5;
-        pill.setTextColor(Color.parseColor(ok ? "#86EFAC" : "#FCD34D"));
-        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        pill.setTypeface(Typeface.DEFAULT_BOLD);
-        pill.setPadding(dp(10), dp(4), dp(10), dp(4));
-        pill.setBackground(makeRoundedBg(ok ? "#052E16" : "#451A03", ok ? "#22C55E" : "#F59E0B", 99));
-        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        pillLp.bottomMargin = dp(8);
-        pill.setLayoutParams(pillLp);
-        heroLeft.addView(pill);
+            TextView permTxt = new TextView(this);
+            permTxt.setText("All-files access is disabled. Enable it to mount game folders zero-copy.");
+            permTxt.setTextColor(0xFFFDE68A);
+            permTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            permBar.addView(permTxt, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView heroTitle = new TextView(this);
-        heroTitle.setText(activeGame != null ? activeGame.title : "Siap Jalankan Game Xbox Series");
-        heroTitle.setTextColor(Color.parseColor("#FFFFFF"));
-        heroTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        heroTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        heroLeft.addView(heroTitle);
+            TextView grantBtn = makeActionButton("Grant", COL_WARN, 0xFF0B0D12);
+            grantBtn.setOnClickListener(v -> requestAllFilesPermission());
+            permBar.addView(grantBtn);
 
-        TextView heroSub = new TextView(this);
-        if (activeGame != null) {
-            heroSub.setText(String.format(
-                    Locale.US,
-                    "Mount G:\\ -> %s  |  %s (%.1f MB)  |  %d file aset\nDriver: %s",
-                    activeGame.folder.getName(),
-                    activeGame.exe.getName(),
-                    activeGame.exeBytes / (1024.0 * 1024.0),
-                    activeGame.assetCount,
-                    selectedDriver
-            ));
-        } else {
-            heroSub.setText("Tambahkan folder game (.exe + aset .rpf) untuk zero-copy mount G:\\,\natau tekan PLAY untuk membuka mode Vulkan + Virtual Gamepad HUD.");
-        }
-        heroSub.setTextColor(Color.parseColor("#CBD5E1"));
-        heroSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        heroSub.setPadding(0, dp(4), dp(12), 0);
-        heroLeft.addView(heroSub);
-        hero.addView(heroLeft);
-
-        Button playBtn = makeButton("▶  PLAY", "#2563EB", "#FFFFFF");
-        playBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        playBtn.setPadding(dp(24), dp(14), dp(24), dp(14));
-        playBtn.setOnClickListener(v -> launchNativeHost());
-        hero.addView(playBtn);
-        mainContentArea.addView(hero);
-
-        // 2. Action Toolbar (Add Folder + Storage Permission)
-        LinearLayout toolbar = new LinearLayout(this);
-        toolbar.setOrientation(LinearLayout.HORIZONTAL);
-        toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.setPadding(0, dp(14), 0, dp(10));
-
-        TextView libLabel = new TextView(this);
-        libLabel.setText("LIBRARY FOLDER GAME (" + games.size() + ")");
-        libLabel.setTextColor(Color.parseColor("#E2E8F0"));
-        libLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        libLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        libLabel.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        toolbar.addView(libLabel);
-
-        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
-            Button permBtn = makeButton("IZIN STORAGE PENUH", "#78350F", "#FDE68A");
-            permBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            permBtn.setOnClickListener(v -> requestAllFilesAccess());
-            toolbar.addView(permBtn);
-            View gap = new View(this);
-            gap.setLayoutParams(new LinearLayout.LayoutParams(dp(8), 1));
-            toolbar.addView(gap);
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            pLp.bottomMargin = dp(14);
+            contentContainer.addView(permBar, pLp);
         }
 
-        Button addFolderBtn = makeButton("+ TAMBAH FOLDER GAME", "#1D4ED8", "#FFFFFF");
-        addFolderBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        addFolderBtn.setOnClickListener(v -> openFolderPicker());
-        toolbar.addView(addFolderBtn);
-        mainContentArea.addView(toolbar);
+        // Hero Banner
+        contentContainer.addView(buildHeroCard(selected));
 
-        // 3. Game Cards Grid (2 columns per row)
+        // Library header row
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hLp.topMargin = dp(20);
+        hLp.bottomMargin = dp(12);
+
+        TextView libTitle = new TextView(this);
+        libTitle.setText(String.format(Locale.US, "Library (%d)", games.size()));
+        libTitle.setTextColor(COL_TEXT);
+        libTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        libTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        headerRow.addView(libTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView addBtn = makeActionButton("+ Add Folder", COL_CARD, COL_TEXT);
+        addBtn.setBackground(roundedRect(COL_CARD, COL_BORDER, dp(8)));
+        addBtn.setOnClickListener(v -> pickGameFolder());
+        headerRow.addView(addBtn);
+
+        contentContainer.addView(headerRow, hLp);
+
         if (games.isEmpty()) {
-            LinearLayout empty = makeCard();
-            TextView msg = new TextView(this);
-            msg.setText("Belum ada folder game Xbox terdeteksi.\n\n"
-                    + "1. Taruh folder game kamu (berisi .exe + folder aset .rpf) di:\n"
-                    + "   /sdcard/VIXemu/Games/<NamaGame>/\n"
-                    + "2. Atau klik '+ TAMBAH FOLDER GAME' di atas untuk memilih folder langsung\n"
-                    + "   (zero-copy: aset ratusan GB tidak disalin, langsung dibaca on-demand via pread).");
-            msg.setTextColor(Color.parseColor("#94A3B8"));
-            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            empty.addView(msg);
-            mainContentArea.addView(empty);
-            return;
-        }
+            contentContainer.addView(buildEmptyLibraryCard());
+        } else {
+            HorizontalScrollView shelf = new HorizontalScrollView(this);
+            shelf.setHorizontalScrollBarEnabled(false);
 
-        LinearLayout currentRow = null;
-        for (int i = 0; i < games.size(); i++) {
-            if (i % 2 == 0) {
-                currentRow = new LinearLayout(this);
-                currentRow.setOrientation(LinearLayout.HORIZONTAL);
-                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                rowLp.bottomMargin = dp(10);
-                currentRow.setLayoutParams(rowLp);
-                mainContentArea.addView(currentRow);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (GameEntry g : games) {
+                boolean isSelected = selected != null
+                        && selected.folder.getAbsolutePath().equals(g.folder.getAbsolutePath());
+                row.addView(buildGamePosterCard(g, isSelected));
             }
-            GameEntry g = games.get(i);
-            boolean selected = g.exe.getAbsolutePath().equals(selectedExePath);
-            LinearLayout card = buildGameCard(g, selected);
-            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (i % 2 == 0) cLp.rightMargin = dp(6);
-            else cLp.leftMargin = dp(6);
-            card.setLayoutParams(cLp);
-            currentRow.addView(card);
-        }
-        if (games.size() % 2 == 1 && currentRow != null) {
-            View filler = new View(this);
-            filler.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
-            currentRow.addView(filler);
+            shelf.addView(row);
+            contentContainer.addView(shelf, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         }
     }
 
-    private LinearLayout buildGameCard(GameEntry g, boolean selected) {
+    private View buildHeroCard(GameEntry selected) {
+        FrameLayout hero = new FrameLayout(this);
+        hero.setBackground(roundedRect(COL_CARD, COL_BORDER, dp(14)));
+        clipRounded(hero, dp(14));
+
+        // Optional real artwork backdrop from the game folder
+        if (selected != null && selected.coverImage != null) {
+            Bitmap bmp = decodeCoverBitmap(selected.coverImage, 900);
+            if (bmp != null) {
+                ImageView bg = new ImageView(this);
+                bg.setImageBitmap(bmp);
+                bg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                hero.addView(bg, new FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT, dp(220)));
+            }
+        }
+
+        // Smooth dark scrim so typography stays legible over any cover art
+        View scrim = new View(this);
+        GradientDrawable grad = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] { 0x550B0D12, 0xCC0B0D12, 0xF50B0D12 });
+        scrim.setBackground(grad);
+        hero.addView(scrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(220)));
+
+        // Foreground info + Play CTA
+        LinearLayout fg = new LinearLayout(this);
+        fg.setOrientation(LinearLayout.VERTICAL);
+        fg.setGravity(Gravity.BOTTOM);
+        fg.setPadding(dp(20), dp(20), dp(20), dp(20));
+
+        TextView kicker = new TextView(this);
+        kicker.setText(selected != null ? "READY TO LAUNCH" : "FEXCORE + VULKAN 1.2 HOST");
+        kicker.setTextColor(selected != null ? COL_PLAY : COL_ACCENT);
+        kicker.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        kicker.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        fg.addView(kicker);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(selected != null ? selected.title : "No Game Selected");
+        titleTv.setTextColor(COL_TEXT);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        titleTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        titleTv.setMaxLines(1);
+        titleTv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tLp.topMargin = dp(4);
+        fg.addView(titleTv, tLp);
+
+        TextView metaTv = new TextView(this);
+        if (selected != null) {
+            String exeInfo = selected.exe != null
+                    ? String.format(Locale.US, "%s (%.1f MB) · %d files · G:\\ mount",
+                            selected.exe.getName(),
+                            selected.exeBytes / (1024.0 * 1024.0),
+                            selected.assetCount)
+                    : "No .exe detected in folder";
+            metaTv.setText(exeInfo);
+        } else {
+            metaTv.setText("Add a game folder to mount it as G:\\, or tap Play to run the FEXCore x86-64 self-test.");
+        }
+        metaTv.setTextColor(COL_SUBTEXT);
+        metaTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        metaTv.setMaxLines(2);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mLp.topMargin = dp(4);
+        mLp.bottomMargin = dp(16);
+        fg.addView(metaTv, mLp);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView playBtn = makeActionButton(selected != null ? "Play" : "Run Self-Test", COL_PLAY, 0xFF062016);
+        playBtn.setPadding(dp(26), dp(11), dp(26), dp(11));
+        playBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        playBtn.setOnClickListener(v -> launchRuntime());
+        actions.addView(playBtn);
+
+        TextView logsQuick = makeActionButton("Logs", COL_CARD, COL_TEXT);
+        logsQuick.setBackground(roundedRect(0xAA171C27, COL_BORDER, dp(8)));
+        logsQuick.setPadding(dp(18), dp(11), dp(18), dp(11));
+        LinearLayout.LayoutParams lqLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lqLp.leftMargin = dp(10);
+        logsQuick.setOnClickListener(v -> {
+            currentTab = Tab.SETTINGS;
+            renderCurrentTab();
+        });
+        actions.addView(logsQuick, lqLp);
+
+        fg.addView(actions);
+        hero.addView(fg, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(220)));
+
+        return hero;
+    }
+
+    private View buildGamePosterCard(final GameEntry g, boolean active) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        card.setBackground(makeRoundedBg(
-                selected ? "#172A46" : "#111827",
-                selected ? "#3B82F6" : "#1F2937",
-                12));
+        card.setBackground(roundedRect(active ? COL_CARD_ACTIVE : COL_CARD,
+                active ? COL_ACCENT : COL_BORDER, dp(12)));
+        clipRounded(card, dp(12));
 
-        // Top badge row
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
+        // Cover art area (156dp x 190dp)
+        FrameLayout artBox = new FrameLayout(this);
+        artBox.setBackgroundColor(0xFF0F131C);
 
-        TextView badge = new TextView(this);
-        badge.setText(g.peValid ? "PE32+ x86-64" : "NON-PE");
-        badge.setTextColor(Color.parseColor(g.peValid ? "#86EFAC" : "#FCA5A5"));
-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        badge.setTypeface(Typeface.DEFAULT_BOLD);
-        badge.setPadding(dp(7), dp(2), dp(7), dp(2));
-        badge.setBackground(makeRoundedBg(g.peValid ? "#052E16" : "#450A0A", g.peValid ? "#22C55E" : "#EF4444", 6));
-        top.addView(badge);
-
-        View sp = new View(this);
-        sp.setLayoutParams(new LinearLayout.LayoutParams(0, 1, 1f));
-        top.addView(sp);
-
-        if (selected) {
-            TextView sel = new TextView(this);
-            sel.setText("TERPILIH");
-            sel.setTextColor(Color.parseColor("#60A5FA"));
-            sel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-            sel.setTypeface(Typeface.DEFAULT_BOLD);
-            top.addView(sel);
+        Bitmap bmp = g.coverImage != null ? decodeCoverBitmap(g.coverImage, 420) : null;
+        if (bmp != null) {
+            ImageView iv = new ImageView(this);
+            iv.setImageBitmap(bmp);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            artBox.addView(iv, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        } else {
+            // Clean typographic monogram fallback (no emojis)
+            TextView mono = new TextView(this);
+            String initials = makeInitials(g.title);
+            mono.setText(initials);
+            mono.setTextColor(0xFF334155);
+            mono.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+            mono.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+            mono.setGravity(Gravity.CENTER);
+            artBox.addView(mono, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         }
-        card.addView(top);
+
+        // Small status pill in top-right of cover
+        TextView badge = new TextView(this);
+        badge.setText(g.peValid ? "x64 PE" : "DIR");
+        badge.setTextColor(g.peValid ? 0xFFA7F3D0 : COL_SUBTEXT);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        badge.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        badge.setBackground(roundedRect(0xCC0B0D12, COL_BORDER, dp(6)));
+        badge.setPadding(dp(7), dp(3), dp(7), dp(3));
+        FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        bLp.setMargins(dp(8), dp(8), dp(8), dp(8));
+        artBox.addView(badge, bLp);
+
+        card.addView(artBox, new LinearLayout.LayoutParams(dp(156), dp(176)));
+
+        // Footer label
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.setPadding(dp(10), dp(10), dp(10), dp(10));
 
         TextView name = new TextView(this);
         name.setText(g.title);
-        name.setTextColor(Color.parseColor("#F8FAFC"));
-        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        name.setTypeface(Typeface.DEFAULT_BOLD);
-        name.setPadding(0, dp(8), 0, dp(2));
-        card.addView(name);
+        name.setTextColor(COL_TEXT);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        name.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        name.setMaxLines(1);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(name);
 
-        TextView info = new TextView(this);
-        info.setText(String.format(
-                Locale.US,
-                "%s (%.1f MB)  •  %d file aset\n%s",
-                g.exe.getName(),
-                g.exeBytes / (1024.0 * 1024.0),
-                g.assetCount,
-                g.folder.getAbsolutePath()
-        ));
-        info.setTextColor(Color.parseColor("#94A3B8"));
-        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        TextView sub = new TextView(this);
+        sub.setText(g.exe != null ? g.exe.getName() : "No .exe");
+        sub.setTextColor(COL_MUTED);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sub.setMaxLines(1);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(sub);
+
         card.addView(info);
 
         card.setOnClickListener(v -> {
             selectedGameDir = g.folder.getAbsolutePath();
-            selectedExePath = g.exe.getAbsolutePath();
+            selectedExePath = g.exe != null ? g.exe.getAbsolutePath() : "";
             saveConfig();
             renderCurrentTab();
         });
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(156), LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(12);
+        card.setLayoutParams(lp);
         return card;
     }
 
-    private void renderDriversTab() {
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(0, 0, 0, dp(12));
+    private View buildEmptyLibraryCard() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackground(roundedRect(COL_SURFACE, COL_BORDER, dp(12)));
+        box.setPadding(dp(24), dp(28), dp(24), dp(28));
 
         TextView title = new TextView(this);
-        title.setText("DRIVER GPU VULKAN (ADRENO / TURNIP)");
-        title.setTextColor(Color.parseColor("#F8FAFC"));
+        title.setText("Your library is empty");
+        title.setTextColor(COL_TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        header.addView(title);
+        title.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        box.addView(title);
 
-        Button importBtn = makeButton("+ IMPORT DRIVER (.SO / .ZIP)", "#2563EB", "#FFFFFF");
-        importBtn.setOnClickListener(v -> openFilePicker(REQ_PICK_DRIVER));
-        header.addView(importBtn);
-        mainContentArea.addView(header);
+        TextView desc = new TextView(this);
+        desc.setText("Select a game folder via Add Folder or place folders under /sdcard/VIXemu/Games/. Cover images (.png/.jpg) inside each folder load automatically.");
+        desc.setTextColor(COL_SUBTEXT);
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        desc.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dLp.topMargin = dp(6);
+        box.addView(desc, dLp);
+        return box;
+    }
 
-        List<String> drivers = new ArrayList<>();
-        drivers.add(SYSTEM_DRIVER);
-        File[] files = driversDir.listFiles();
-        if (files != null) {
-            Arrays.sort(files, Comparator.comparing(File::getName));
-            for (File f : files) {
-                if (f.isFile()) drivers.add(f.getName());
-            }
-        }
+    // -------------------------------------------------------------------------
+    // TAB 2: SETTINGS (Graphics, FEXCore JIT, Storage, Live Logs & Download)
+    // -------------------------------------------------------------------------
 
-        for (String name : drivers) {
-            boolean active = name.equals(selectedDriver);
-            LinearLayout row = makeCard();
-            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) row.getLayoutParams();
-            lp.bottomMargin = dp(8);
-            row.setLayoutParams(lp);
-            row.setBackground(makeRoundedBg(
-                    active ? "#172A46" : "#111827",
-                    active ? "#3B82F6" : "#1F2937",
-                    10));
+    private void renderSettingsTab() {
+        // Section 1: Graphics & Drivers
+        addSectionHeader("Graphics Driver");
+        LinearLayout drvCard = makeSettingsCard();
+        List<String> drivers = listAvailableDrivers();
+        for (int i = 0; i < drivers.size(); i++) {
+            final String d = drivers.get(i);
+            boolean active = d.equals(selectedDriver);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(14), dp(12), dp(14), dp(12));
+            if (active) row.setBackgroundColor(COL_CARD_ACTIVE);
 
-            TextView tv = new TextView(this);
-            tv.setText((active ? "●  " : "○  ") + name);
-            tv.setTextColor(Color.parseColor(active ? "#93C5FD" : "#E2E8F0"));
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            tv.setTypeface(active ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-            row.addView(tv);
+            TextView name = new TextView(this);
+            name.setText(d);
+            name.setTextColor(active ? COL_TEXT : COL_SUBTEXT);
+            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            name.setTypeface(Typeface.SANS_SERIF, active ? Typeface.BOLD : Typeface.NORMAL);
+            row.addView(name, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView sub = new TextView(this);
-            sub.setText(name.equals(SYSTEM_DRIVER)
-                    ? "Driver Qualcomm Adreno bawaan sistem (disarankan untuk Snapdragon 8 Elite / Adreno 830)"
-                    : "Driver Vulkan kustom di " + new File(driversDir, name).getAbsolutePath());
-            sub.setTextColor(Color.parseColor("#94A3B8"));
-            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            sub.setPadding(0, dp(3), 0, 0);
-            row.addView(sub);
+            TextView status = new TextView(this);
+            status.setText(active ? "Active" : "Select");
+            status.setTextColor(active ? COL_PLAY : COL_ACCENT);
+            status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            status.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+            row.addView(status);
 
             row.setOnClickListener(v -> {
-                selectedDriver = name;
+                selectedDriver = d;
                 saveConfig();
                 renderCurrentTab();
             });
-            mainContentArea.addView(row);
-        }
-    }
-
-    private void renderDeviceTab() {
-        TextView title = new TextView(this);
-        title.setText("DIAGNOSTIK SPEK HP & KESIAPAN EMULASI");
-        title.setTextColor(Color.parseColor("#F8FAFC"));
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPadding(0, 0, 0, dp(12));
-        mainContentArea.addView(title);
-
-        boolean page4k = (pageSizeBytes == 4096);
-        boolean vulkan12 = (vulkanMajor > 1) || (vulkanMajor == 1 && vulkanMinor >= 2);
-
-        LinearLayout verdictCard = makeCard();
-        TextView vTitle = new TextView(this);
-        vTitle.setText(computeShortVerdict());
-        vTitle.setTextColor(Color.parseColor(page4k && totalRamGb >= 11.5 ? "#86EFAC" : "#FCD34D"));
-        vTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        vTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        verdictCard.addView(vTitle);
-
-        TextView vBody = new TextView(this);
-        vBody.setText(String.format(
-                Locale.US,
-                "• Kernel Page Size: %d bytes (%s untuk FEXCore)\n"
-                        + "• RAM Total: %.1f GB (Tersedia %.1f GB)\n"
-                        + "• Vulkan API: %s (%s untuk Timeline Semaphore & Bindless)\n"
-                        + "• SoC / CPU: %s (%d cores)\n"
-                        + "• Storage Bebas: %.1f GB dari %.1f GB",
-                pageSizeBytes,
-                page4k ? "4 KiB — WAJIB TERPENUHI" : "TIDAK KOMPATIBEL",
-                totalRamGb,
-                availRamGb,
-                vulkanVersionStr,
-                vulkan12 ? "OK" : "KURANG",
-                Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : Build.HARDWARE,
-                cpuCores,
-                freeStorageGb,
-                totalStorageGb
-        ));
-        vBody.setTextColor(Color.parseColor("#CBD5E1"));
-        vBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        vBody.setPadding(0, dp(8), 0, 0);
-        verdictCard.addView(vBody);
-        mainContentArea.addView(verdictCard);
-
-        // Visual RAM usage bar
-        double usedRam = Math.max(0.0, totalRamGb - availRamGb);
-        float ramRatio = totalRamGb > 0 ? (float) (usedRam / totalRamGb) : 0f;
-        mainContentArea.addView(makeMeterCard(
-                String.format(Locale.US, "MEMORI RAM  (%.1f / %.1f GB terpakai)", usedRam, totalRamGb),
-                ramRatio,
-                "#3B82F6"));
-
-        // Visual Storage bar
-        double usedStorage = Math.max(0.0, totalStorageGb - freeStorageGb);
-        float storageRatio = totalStorageGb > 0 ? (float) (usedStorage / totalStorageGb) : 0f;
-        mainContentArea.addView(makeMeterCard(
-                String.format(Locale.US, "STORAGE INTERNAL  (%.1f GB bebas dari %.1f GB)", freeStorageGb, totalStorageGb),
-                storageRatio,
-                "#22C55E"));
-    }
-
-    private LinearLayout makeMeterCard(String label, float ratio, String barHex) {
-        LinearLayout card = makeCard();
-        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) card.getLayoutParams();
-        lp.topMargin = dp(10);
-        card.setLayoutParams(lp);
-
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextColor(Color.parseColor("#E2E8F0"));
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        tv.setPadding(0, 0, 0, dp(8));
-        card.addView(tv);
-
-        LinearLayout track = new LinearLayout(this);
-        track.setOrientation(LinearLayout.HORIZONTAL);
-        track.setBackground(makeRoundedBg("#0B0F17", "#1E293B", 6));
-        track.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(12)));
-
-        float clamped = Math.max(0.02f, Math.min(1.0f, ratio));
-        View fill = new View(this);
-        fill.setBackground(makeRoundedBg(barHex, barHex, 6));
-        fill.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, clamped));
-        track.addView(fill);
-
-        if (clamped < 1.0f) {
-            View rest = new View(this);
-            rest.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f - clamped));
-            track.addView(rest);
-        }
-        card.addView(track);
-        return card;
-    }
-
-    private String computeShortVerdict() {
-        if (pageSizeBytes != 4096) {
-            return "TIDAK KOMPATIBEL (KERNEL " + (pageSizeBytes / 1024) + " KiB)";
-        }
-        boolean vk12 = (vulkanMajor > 1) || (vulkanMajor == 1 && vulkanMinor >= 2);
-        if (!vk12 || totalRamGb < 7.5) {
-            return "SPEK DI BAWAH TARGET";
-        }
-        if (totalRamGb >= 11.5) {
-            return "OPTIMAL • SIAP MAKAN GAME TARGET";
-        }
-        return "TERBATAS • PERLU TUNING MEMORI";
-    }
-
-    private List<GameEntry> scanGameFolders() {
-        Set<File> roots = new LinkedHashSet<>();
-        roots.add(titlesDir);
-        File sdGames = new File(Environment.getExternalStorageDirectory(), "VIXemu/Games");
-        if (sdGames.isDirectory()) roots.add(sdGames);
-        File sdTitles = new File(Environment.getExternalStorageDirectory(), "VIXemu/titles");
-        if (sdTitles.isDirectory()) roots.add(sdTitles);
-        for (String p : registeredFolders) {
-            File f = new File(p);
-            if (f.isDirectory()) roots.add(f);
+            drvCard.addView(row);
+            if (i + 1 < drivers.size()) addHairline(drvCard);
         }
 
-        List<GameEntry> out = new ArrayList<>();
-        Set<String> seenExes = new LinkedHashSet<>();
-        for (File root : roots) {
-            scanDirForGames(root, 0, out, seenExes);
-        }
-        out.sort(Comparator.comparing(g -> g.title.toLowerCase(Locale.US)));
+        addHairline(drvCard);
+        LinearLayout importRow = new LinearLayout(this);
+        importRow.setPadding(dp(14), dp(10), dp(14), dp(10));
+        TextView importBtn = makeActionButton("Import Custom Turnip Driver (.zip / .so)", COL_CARD_ACTIVE, COL_TEXT);
+        importBtn.setBackground(roundedRect(COL_CARD_ACTIVE, COL_BORDER, dp(8)));
+        importBtn.setOnClickListener(v -> pickDriverFile());
+        importRow.addView(importBtn);
+        drvCard.addView(importRow);
+        contentContainer.addView(drvCard);
 
-        if ((selectedExePath == null || selectedExePath.isEmpty()) && !out.isEmpty()) {
-            selectedGameDir = out.get(0).folder.getAbsolutePath();
-            selectedExePath = out.get(0).exe.getAbsolutePath();
+        // Section 2: CPU & Emulation
+        addSectionHeader("CPU & Emulation");
+        LinearLayout cpuCard = makeSettingsCard();
+
+        LinearLayout mbRow = new LinearLayout(this);
+        mbRow.setOrientation(LinearLayout.HORIZONTAL);
+        mbRow.setGravity(Gravity.CENTER_VERTICAL);
+        mbRow.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        LinearLayout mbLabels = new LinearLayout(this);
+        mbLabels.setOrientation(LinearLayout.VERTICAL);
+        TextView mbTitle = new TextView(this);
+        mbTitle.setText("FEXCore Multiblock JIT");
+        mbTitle.setTextColor(COL_TEXT);
+        mbTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        mbTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        mbLabels.addView(mbTitle);
+        TextView mbSub = new TextView(this);
+        mbSub.setText("Compile multiple basic blocks together for higher ARM64 throughput");
+        mbSub.setTextColor(COL_MUTED);
+        mbSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        mbLabels.addView(mbSub);
+        mbRow.addView(mbLabels, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Switch mbSwitch = new Switch(this);
+        mbSwitch.setChecked(fexMultiblock);
+        mbSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            fexMultiblock = checked;
             saveConfig();
+        });
+        mbRow.addView(mbSwitch);
+        cpuCard.addView(mbRow);
+
+        addHairline(cpuCard);
+        addKeyValueRow(cpuCard, "Kernel Page Size",
+                pageSizeBytes == 4096 ? "4096 B (Compatible)" : pageSizeBytes + " B (Incompatible)",
+                pageSizeBytes == 4096 ? COL_PLAY : COL_WARN);
+        contentContainer.addView(cpuCard);
+
+        // Section 3: Runtime Logs & Export (for standalone phone installs without USB)
+        addSectionHeader("Runtime Logs");
+        LinearLayout logCard = makeSettingsCard();
+        logCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+
+        LinearLayout logActions = new LinearLayout(this);
+        logActions.setOrientation(LinearLayout.HORIZONTAL);
+        logActions.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView dlBtn = makeActionButton("Download Log", COL_ACCENT, COL_TEXT);
+        dlBtn.setOnClickListener(v -> exportLogToDownloads());
+        logActions.addView(dlBtn);
+
+        TextView refreshBtn = makeActionButton("Refresh", COL_CARD_ACTIVE, COL_TEXT);
+        refreshBtn.setBackground(roundedRect(COL_CARD_ACTIVE, COL_BORDER, dp(8)));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.leftMargin = dp(8);
+        refreshBtn.setOnClickListener(v -> renderCurrentTab());
+        logActions.addView(refreshBtn, rLp);
+
+        TextView clearBtn = makeActionButton("Clear", COL_CARD_ACTIVE, COL_SUBTEXT);
+        clearBtn.setBackground(roundedRect(COL_CARD_ACTIVE, COL_BORDER, dp(8)));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cLp.leftMargin = dp(8);
+        clearBtn.setOnClickListener(v -> {
+            if (logFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                logFile.delete();
+            }
+            Toast.makeText(this, "Log cleared", Toast.LENGTH_SHORT).show();
+            renderCurrentTab();
+        });
+        logActions.addView(clearBtn, cLp);
+        logCard.addView(logActions);
+
+        TextView logPreview = new TextView(this);
+        logPreview.setText(readLogTail(12000));
+        logPreview.setTextColor(0xFFCBD5E1);
+        logPreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        logPreview.setTypeface(Typeface.MONOSPACE);
+        logPreview.setBackground(roundedRect(COL_BG, COL_BORDER, dp(8)));
+        logPreview.setPadding(dp(12), dp(10), dp(12), dp(10));
+        logPreview.setTextIsSelectable(true);
+        LinearLayout.LayoutParams lpLog = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lpLog.topMargin = dp(12);
+        logCard.addView(logPreview, lpLog);
+
+        contentContainer.addView(logCard);
+    }
+
+    // -------------------------------------------------------------------------
+    // TAB 3: ABOUT (App info, Hardware Telemetry, Open-Source Credits)
+    // -------------------------------------------------------------------------
+
+    private void renderAboutTab() {
+        LinearLayout headerCard = makeSettingsCard();
+        headerCard.setPadding(dp(18), dp(18), dp(18), dp(18));
+
+        TextView appTitle = new TextView(this);
+        appTitle.setText("VIXemu for Android");
+        appTitle.setTextColor(COL_TEXT);
+        appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        appTitle.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        headerCard.addView(appTitle);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Native single-process Xbox GDK compatibility layer for ARM64 Android powered by FEXCore JIT and Vulkan 1.2.");
+        subtitle.setTextColor(COL_SUBTEXT);
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sLp.topMargin = dp(6);
+        headerCard.addView(subtitle, sLp);
+
+        LinearLayout metaRow = new LinearLayout(this);
+        metaRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mLp.topMargin = dp(14);
+        TextView ghBtn = makeActionButton("Open GitHub Repo", COL_CARD_ACTIVE, COL_TEXT);
+        ghBtn.setBackground(roundedRect(COL_CARD_ACTIVE, COL_BORDER, dp(8)));
+        ghBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_URL)));
+            } catch (Exception ignored) {
+                Toast.makeText(this, GITHUB_URL, Toast.LENGTH_LONG).show();
+            }
+        });
+        metaRow.addView(ghBtn);
+        headerCard.addView(metaRow, mLp);
+        contentContainer.addView(headerCard);
+
+        addSectionHeader("Device Hardware");
+        LinearLayout hwCard = makeSettingsCard();
+        addKeyValueRow(hwCard, "Device", Build.MANUFACTURER + " " + Build.MODEL, COL_TEXT);
+        addHairline(hwCard);
+        addKeyValueRow(hwCard, "SoC / ABI",
+                (Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : Build.HARDWARE) + " · arm64-v8a", COL_TEXT);
+        addHairline(hwCard);
+        addKeyValueRow(hwCard, "CPU Cores", cpuCores + " cores", COL_TEXT);
+        addHairline(hwCard);
+        addKeyValueRow(hwCard, "Vulkan API", vulkanVersionStr, vulkanMajor >= 1 ? COL_PLAY : COL_WARN);
+        addHairline(hwCard);
+        addKeyValueRow(hwCard, "Kernel Page Size", pageSizeBytes + " bytes",
+                pageSizeBytes == 4096 ? COL_PLAY : COL_WARN);
+        addHairline(hwCard);
+        addProgressRow(hwCard, "Memory (RAM)",
+                String.format(Locale.US, "%.1f / %.1f GB free", availRamGb, totalRamGb),
+                totalRamGb > 0 ? (float) ((totalRamGb - availRamGb) / totalRamGb) : 0f);
+        addHairline(hwCard);
+        addProgressRow(hwCard, "Internal Storage",
+                String.format(Locale.US, "%.1f / %.1f GB free", freeStorageGb, totalStorageGb),
+                totalStorageGb > 0 ? (float) ((totalStorageGb - freeStorageGb) / totalStorageGb) : 0f);
+        contentContainer.addView(hwCard);
+
+        addSectionHeader("Build & License");
+        LinearLayout licCard = makeSettingsCard();
+        addKeyValueRow(licCard, "Version", "0.1.0 (Milestone 12)", COL_TEXT);
+        addHairline(licCard);
+        addKeyValueRow(licCard, "License", "GPL-3.0-or-later", COL_SUBTEXT);
+        addHairline(licCard);
+        addKeyValueRow(licCard, "Components", "FEXCore, Vulkan 1.2 (ash), Naga", COL_SUBTEXT);
+        contentContainer.addView(licCard);
+    }
+
+    // -------------------------------------------------------------------------
+    // Cover-art scanner & safe downscaled bitmap decoder
+    // -------------------------------------------------------------------------
+
+    private File findCoverImage(File folder) {
+        if (folder == null || !folder.isDirectory()) return null;
+        String[] preferred = {
+                "cover", "poster", "boxart", "banner", "keyart", "hero",
+                "background", "splash", "logo", "icon", "folder", "thumb"
+        };
+        List<File> dirsToCheck = new ArrayList<>();
+        dirsToCheck.add(folder);
+        for (String sub : new String[] { "Assets", "assets", "Images", "images", "Art", "art", "Media", "media" }) {
+            File d = new File(folder, sub);
+            if (d.isDirectory()) dirsToCheck.add(d);
+        }
+
+        File firstFallback = null;
+        for (File dir : dirsToCheck) {
+            File[] files = dir.listFiles();
+            if (files == null) continue;
+            Arrays.sort(files, Comparator.comparing(File::getName));
+            for (File f : files) {
+                if (!f.isFile()) continue;
+                String lower = f.getName().toLowerCase(Locale.US);
+                if (!isImageFile(lower)) continue;
+                if (firstFallback == null) firstFallback = f;
+                for (String key : preferred) {
+                    if (lower.contains(key)) return f;
+                }
+            }
+        }
+        return firstFallback;
+    }
+
+    private boolean isImageFile(String lowerName) {
+        return lowerName.endsWith(".png")
+                || lowerName.endsWith(".jpg")
+                || lowerName.endsWith(".jpeg")
+                || lowerName.endsWith(".webp");
+    }
+
+    private Bitmap decodeCoverBitmap(File file, int maxDim) {
+        String key = file.getAbsolutePath() + "@" + maxDim;
+        if (coverCache.containsKey(key)) return coverCache.get(key);
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+            int sample = 1;
+            int longest = Math.max(bounds.outWidth, bounds.outHeight);
+            while (longest / sample > maxDim) sample *= 2;
+
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap bmp = BitmapFactory.decodeFile(file.getAbsolutePath(), opts);
+            if (bmp != null) coverCache.put(key, bmp);
+            return bmp;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Log reader & one-tap Download to Android Downloads (no USB/ADB needed)
+    // -------------------------------------------------------------------------
+
+    private String readLogTail(int maxChars) {
+        if (!logFile.isFile()) {
+            return "No runtime logs yet.\nTap Play or Run Self-Test on the Games tab, then return here to view or download the log.";
+        }
+        try (FileInputStream in = new FileInputStream(logFile)) {
+            long len = logFile.length();
+            if (len > maxChars) {
+                //noinspection ResultOfMethodCallIgnored
+                in.skip(len - maxChars);
+            }
+            byte[] buf = new byte[(int) Math.min(len, maxChars)];
+            int n = in.read(buf);
+            if (n <= 0) return "(empty log)";
+            return new String(buf, 0, n, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "Failed reading log: " + e.getMessage();
+        }
+    }
+
+    private String buildFullExportLog() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("VIXemu Runtime Log Export\n");
+        sb.append("Device: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append("\n");
+        sb.append("Android API: ").append(Build.VERSION.SDK_INT).append(" | PageSize: ").append(pageSizeBytes).append("\n");
+        sb.append("Vulkan: ").append(vulkanVersionStr).append(" | Driver: ").append(selectedDriver).append("\n");
+        sb.append("Selected GameDir: ").append(selectedGameDir).append("\n");
+        sb.append("Selected Exe: ").append(selectedExePath).append("\n");
+        sb.append("------------------------------------------------------------\n");
+        sb.append(readLogTail(256 * 1024));
+        return sb.toString();
+    }
+
+    private void exportLogToDownloads() {
+        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        String filename = "VIXemu_log_" + stamp + ".txt";
+        byte[] payload = buildFullExportLog().getBytes(StandardCharsets.UTF_8);
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+                values.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri != null) {
+                    try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                        if (out != null) {
+                            out.write(payload);
+                            out.flush();
+                            Toast.makeText(this, "Saved to Downloads/" + filename, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall through to SAF picker
+            }
+        }
+
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, filename);
+        try {
+            startActivityForResult(intent, REQ_EXPORT_LOG_DOC);
+        } catch (Exception e) {
+            Toast.makeText(this, "Export failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Library scanner, config persistence, and native launch
+    // -------------------------------------------------------------------------
+
+    private List<GameEntry> scanGameLibrary() {
+        List<GameEntry> out = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+
+        for (String path : registeredFolders) {
+            File dir = new File(path);
+            if (dir.isDirectory() && seen.add(dir.getAbsolutePath())) {
+                out.add(inspectGameFolder(dir));
+            }
+        }
+
+        File defaultRoot = new File(Environment.getExternalStorageDirectory(), "VIXemu/Games");
+        if (defaultRoot.isDirectory()) {
+            File[] subs = defaultRoot.listFiles();
+            if (subs != null) {
+                Arrays.sort(subs, Comparator.comparing(File::getName));
+                for (File sub : subs) {
+                    if (sub.isDirectory() && seen.add(sub.getAbsolutePath())) {
+                        out.add(inspectGameFolder(sub));
+                    }
+                }
+            }
         }
         return out;
     }
 
-    private void scanDirForGames(File dir, int depth, List<GameEntry> out, Set<String> seenExes) {
-        if (depth > 2 || !dir.isDirectory() || !dir.canRead()) return;
-        File[] children = dir.listFiles();
-        if (children == null) return;
+    private GameEntry inspectGameFolder(File dir) {
+        GameEntry g = new GameEntry();
+        g.folder = dir;
+        g.title = dir.getName();
+        g.coverImage = findCoverImage(dir);
 
-        File bestExe = null;
-        int assets = 0;
-        for (File child : children) {
-            if (child.isFile()) {
-                String lower = child.getName().toLowerCase(Locale.US);
-                if (lower.endsWith(".exe")) {
-                    if (bestExe == null || child.length() > bestExe.length()) {
-                        bestExe = child;
-                    }
-                } else {
-                    assets++;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            Arrays.sort(files, Comparator.comparing(File::getName));
+            g.assetCount = files.length;
+            for (File f : files) {
+                if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".exe")) {
+                    g.exe = f;
+                    g.exeBytes = f.length();
+                    g.peValid = checkPeMagic(f);
+                    break;
                 }
-            } else if (child.isDirectory()) {
-                assets++;
             }
         }
-        if (bestExe != null && seenExes.add(bestExe.getAbsolutePath())) {
-            GameEntry e = new GameEntry();
-            e.folder = dir;
-            e.exe = bestExe;
-            e.title = dir.equals(titlesDir) ? stripExt(bestExe.getName()) : dir.getName();
-            e.assetCount = assets;
-            e.exeBytes = bestExe.length();
-            e.peValid = isValidAmd64Pe(bestExe);
-            out.add(e);
-        }
-        for (File child : children) {
-            if (child.isDirectory()) {
-                scanDirForGames(child, depth + 1, out, seenExes);
-            }
-        }
+        return g;
     }
 
-    private GameEntry findSelectedGame(List<GameEntry> games) {
-        for (GameEntry g : games) {
-            if (g.exe.getAbsolutePath().equals(selectedExePath)) return g;
-        }
-        return games.isEmpty() ? null : games.get(0);
-    }
-
-    private String stripExt(String name) {
-        int dot = name.lastIndexOf('.');
-        return dot > 0 ? name.substring(0, dot) : name;
-    }
-
-    /** Reads only the first 4 KiB header to check MZ + PE + AMD64 (0x8664). */
-    private boolean isValidAmd64Pe(File file) {
-        byte[] hdr = new byte[4096];
-        try (FileInputStream fis = new FileInputStream(file)) {
-            int n = fis.read(hdr);
-            if (n < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return false;
-            int peOff = (hdr[0x3C] & 0xFF)
-                    | ((hdr[0x3D] & 0xFF) << 8)
-                    | ((hdr[0x3E] & 0xFF) << 16)
-                    | ((hdr[0x3F] & 0xFF) << 24);
-            if (peOff < 0 || peOff + 6 > n) return false;
-            if (hdr[peOff] != 'P' || hdr[peOff + 1] != 'E' || hdr[peOff + 2] != 0 || hdr[peOff + 3] != 0) {
-                return false;
-            }
-            int machine = (hdr[peOff + 4] & 0xFF) | ((hdr[peOff + 5] & 0xFF) << 8);
-            return machine == 0x8664;
+    private boolean checkPeMagic(File f) {
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] hdr = new byte[2];
+            return in.read(hdr) == 2 && hdr[0] == 'M' && hdr[1] == 'Z';
         } catch (Exception ignored) {
             return false;
         }
     }
 
-    private void openFolderPicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        startActivityForResult(intent, REQ_PICK_GAME_FOLDER);
+    private GameEntry resolveSelectedGame(List<GameEntry> games) {
+        for (GameEntry g : games) {
+            if (g.folder.getAbsolutePath().equals(selectedGameDir)) return g;
+        }
+        if (!games.isEmpty()) {
+            GameEntry first = games.get(0);
+            selectedGameDir = first.folder.getAbsolutePath();
+            selectedExePath = first.exe != null ? first.exe.getAbsolutePath() : "";
+            return first;
+        }
+        return null;
     }
 
-    private void openFilePicker(int reqCode) {
+    private void pickGameFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        try {
+            startActivityForResult(intent, REQ_PICK_GAME_FOLDER);
+        } catch (Exception e) {
+            Toast.makeText(this, "Folder picker unavailable", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void pickDriverFile() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
-        startActivityForResult(intent, reqCode);
+        try {
+            startActivityForResult(intent, REQ_PICK_DRIVER);
+        } catch (Exception e) {
+            Toast.makeText(this, "File picker unavailable", Toast.LENGTH_SHORT).show();
+        }
     }
 
-    private void requestAllFilesAccess() {
-        if (Build.VERSION.SDK_INT >= 30) {
+    private void requestAllFilesPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
-                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
-                intent.setData(Uri.parse("package:" + getPackageName()));
-                startActivity(intent);
+                Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName()));
+                startActivity(i);
             } catch (Exception e) {
                 startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
             }
@@ -794,34 +1028,50 @@ public class LauncherActivity extends Activity {
     }
 
     @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
 
-        if (requestCode == REQ_PICK_GAME_FOLDER) {
-            try {
-                getContentResolver().takePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (Exception ignored) {
-            }
-            String resolved = resolveTreeUriToPath(uri);
-            if (resolved != null) {
-                registeredFolders.add(resolved);
+        if (req == REQ_PICK_GAME_FOLDER) {
+            String realPath = resolveTreeUriToPath(uri);
+            if (realPath != null) {
+                registeredFolders.add(realPath);
+                selectedGameDir = realPath;
+                GameEntry g = inspectGameFolder(new File(realPath));
+                selectedExePath = g.exe != null ? g.exe.getAbsolutePath() : "";
                 saveConfig();
+                Toast.makeText(this, "Added folder: " + g.title, Toast.LENGTH_SHORT).show();
                 renderCurrentTab();
-                Toast.makeText(this, "Folder game ditambahkan: " + resolved, Toast.LENGTH_LONG).show();
             } else {
-                Toast.makeText(this, "Pilih folder di penyimpanan internal (/sdcard/...)", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "Could not resolve folder path", Toast.LENGTH_LONG).show();
             }
-        } else if (requestCode == REQ_PICK_DRIVER) {
-            String name = queryDisplayName(uri);
+        } else if (req == REQ_PICK_DRIVER) {
+            String name = queryFileName(uri);
+            if (name == null || name.isEmpty()) name = "custom_driver.zip";
             File dst = new File(driversDir, name);
-            if (copyUriToFile(uri, dst)) {
-                selectedDriver = name;
-                saveConfig();
-                renderCurrentTab();
-                Toast.makeText(this, "Driver diimpor: " + name, Toast.LENGTH_SHORT).show();
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(dst)) {
+                if (in != null) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    selectedDriver = name;
+                    saveConfig();
+                    Toast.makeText(this, "Driver imported: " + name, Toast.LENGTH_SHORT).show();
+                    renderCurrentTab();
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "Import failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        } else if (req == REQ_EXPORT_LOG_DOC) {
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out != null) {
+                    out.write(buildFullExportLog().getBytes(StandardCharsets.UTF_8));
+                    Toast.makeText(this, "Log exported", Toast.LENGTH_SHORT).show();
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "Export failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
             }
         }
     }
@@ -831,63 +1081,65 @@ public class LauncherActivity extends Activity {
             String docId = DocumentsContract.getTreeDocumentId(treeUri);
             String[] parts = docId.split(":", 2);
             if (parts.length == 2 && "primary".equalsIgnoreCase(parts[0])) {
-                return new File(Environment.getExternalStorageDirectory(), parts[1]).getAbsolutePath();
+                return Environment.getExternalStorageDirectory().getAbsolutePath() + "/" + parts[1];
             }
-            if (parts.length == 2) {
-                return "/storage/" + parts[0] + "/" + parts[1];
+            if (parts.length == 1 && "primary".equalsIgnoreCase(parts[0])) {
+                return Environment.getExternalStorageDirectory().getAbsolutePath();
             }
         } catch (Exception ignored) {
         }
         return null;
     }
 
-    private String queryDisplayName(Uri uri) {
-        String fallback = "driver_" + System.currentTimeMillis();
+    private String queryFileName(Uri uri) {
         try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                if (idx >= 0) {
-                    String n = c.getString(idx);
-                    if (n != null && !n.isEmpty()) return n;
-                }
+                if (idx >= 0) return c.getString(idx);
             }
         } catch (Exception ignored) {
         }
-        return fallback;
+        return null;
     }
 
-    private boolean copyUriToFile(Uri uri, File dst) {
-        try (InputStream in = getContentResolver().openInputStream(uri);
-             OutputStream out = new FileOutputStream(dst)) {
-            if (in == null) return false;
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
+    private List<String> listAvailableDrivers() {
+        List<String> list = new ArrayList<>();
+        list.add(SYSTEM_DRIVER);
+        File[] files = driversDir.listFiles();
+        if (files != null) {
+            Arrays.sort(files, Comparator.comparing(File::getName));
+            for (File f : files) {
+                if (f.isFile()) list.add(f.getName());
             }
-            return true;
-        } catch (Exception e) {
-            Toast.makeText(this, "Gagal menyalin: " + e.getMessage(), Toast.LENGTH_LONG).show();
-            return false;
         }
+        return list;
+    }
+
+    private void launchRuntime() {
+        saveConfig();
+        startActivity(new Intent(this, NativeActivity.class));
     }
 
     private void loadSavedConfig() {
         if (!configFile.isFile()) return;
-        try (FileInputStream fis = new FileInputStream(configFile)) {
-            byte[] data = new byte[(int) Math.min(configFile.length(), 32768)];
-            int n = fis.read(data);
+        try (FileInputStream in = new FileInputStream(configFile)) {
+            byte[] buf = new byte[(int) Math.min(configFile.length(), 65536)];
+            int n = in.read(buf);
             if (n <= 0) return;
-            String text = new String(data, 0, n, StandardCharsets.UTF_8);
+            String text = new String(buf, 0, n, StandardCharsets.UTF_8);
             for (String line : text.split("\n")) {
                 int eq = line.indexOf('=');
                 if (eq <= 0) continue;
                 String k = line.substring(0, eq).trim();
                 String v = line.substring(eq + 1).trim();
-                if ("game_dir".equals(k)) selectedGameDir = v;
-                if ("exe".equals(k)) selectedExePath = v;
-                if ("driver".equals(k) && !v.isEmpty()) selectedDriver = v;
-                if ("folder".equals(k) && !v.isEmpty()) registeredFolders.add(v);
+                switch (k) {
+                    case "game_dir": selectedGameDir = v; break;
+                    case "exe": selectedExePath = v; break;
+                    case "driver": if (!v.isEmpty()) selectedDriver = v; break;
+                    case "multiblock": fexMultiblock = !"false".equalsIgnoreCase(v); break;
+                    case "folder": if (!v.isEmpty()) registeredFolders.add(v); break;
+                    default: break;
+                }
             }
         } catch (Exception ignored) {
         }
@@ -895,55 +1147,181 @@ public class LauncherActivity extends Activity {
 
     private void saveConfig() {
         StringBuilder sb = new StringBuilder();
-        sb.append("game_dir=").append(selectedGameDir == null ? "" : selectedGameDir).append('\n');
-        sb.append("exe=").append(selectedExePath == null ? "" : selectedExePath).append('\n');
-        sb.append("driver=").append(selectedDriver == null ? SYSTEM_DRIVER : selectedDriver).append('\n');
-        for (String folder : registeredFolders) {
-            sb.append("folder=").append(folder).append('\n');
+        sb.append("game_dir=").append(selectedGameDir).append('\n');
+        sb.append("exe=").append(selectedExePath).append('\n');
+        sb.append("driver=").append(selectedDriver).append('\n');
+        sb.append("multiblock=").append(fexMultiblock).append('\n');
+        for (String f : registeredFolders) {
+            sb.append("folder=").append(f).append('\n');
         }
-        try (FileOutputStream fos = new FileOutputStream(configFile)) {
-            fos.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        try (FileOutputStream out = new FileOutputStream(configFile)) {
+            out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
         } catch (Exception ignored) {
         }
     }
 
-    private void launchNativeHost() {
-        saveConfig();
-        startActivity(new Intent(this, NativeActivity.class));
+    private void probeHardwareSpecs() {
+        pageSizeBytes = Os.sysconf(OsConstants._SC_PAGESIZE);
+        cpuCores = Runtime.getRuntime().availableProcessors();
+
+        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        if (am != null) {
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            totalRamGb = mi.totalMem / (1024.0 * 1024.0 * 1024.0);
+            availRamGb = mi.availMem / (1024.0 * 1024.0 * 1024.0);
+        }
+
+        StatFs stat = new StatFs(Environment.getDataDirectory().getPath());
+        totalStorageGb = (stat.getBlockCountLong() * (double) stat.getBlockSizeLong()) / (1024.0 * 1024.0 * 1024.0);
+        freeStorageGb = (stat.getAvailableBlocksLong() * (double) stat.getBlockSizeLong()) / (1024.0 * 1024.0 * 1024.0);
+
+        vulkanVersionStr = "Unavailable";
+        vulkanMajor = 0;
+        PackageManager pm = getPackageManager();
+        for (FeatureInfo fi : pm.getSystemAvailableFeatures()) {
+            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(fi.name)) {
+                int v = fi.version;
+                vulkanMajor = (v >> 22) & 0x3FF;
+                int minor = (v >> 12) & 0x3FF;
+                int patch = v & 0xFFF;
+                vulkanVersionStr = String.format(Locale.US, "Vulkan %d.%d.%d", vulkanMajor, minor, patch);
+                break;
+            }
+        }
     }
 
-    private LinearLayout makeCard() {
+    // -------------------------------------------------------------------------
+    // UI helpers
+    // -------------------------------------------------------------------------
+
+    private void addSectionHeader(String title) {
+        TextView tv = new TextView(this);
+        tv.setText(title.toUpperCase(Locale.US));
+        tv.setTextColor(COL_MUTED);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(18);
+        lp.bottomMargin = dp(8);
+        contentContainer.addView(tv, lp);
+    }
+
+    private LinearLayout makeSettingsCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        card.setBackground(makeRoundedBg("#111827", "#1F2937", 12));
-        card.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        card.setBackground(roundedRect(COL_SURFACE, COL_BORDER, dp(12)));
+        clipRounded(card, dp(12));
         return card;
     }
 
-    private Button makeButton(String text, String bgHex, String fgHex) {
-        Button btn = new Button(this);
+    private void addHairline(LinearLayout parent) {
+        View v = new View(this);
+        v.setBackgroundColor(COL_BORDER);
+        parent.addView(v, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+    }
+
+    private void addKeyValueRow(LinearLayout parent, String key, String value, int valueColor) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        TextView kTv = new TextView(this);
+        kTv.setText(key);
+        kTv.setTextColor(COL_SUBTEXT);
+        kTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        row.addView(kTv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView vTv = new TextView(this);
+        vTv.setText(value);
+        vTv.setTextColor(valueColor);
+        vTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        vTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        row.addView(vTv);
+        parent.addView(row);
+    }
+
+    private void addProgressRow(LinearLayout parent, String label, String readout, float usedRatio) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        TextView lTv = new TextView(this);
+        lTv.setText(label);
+        lTv.setTextColor(COL_SUBTEXT);
+        lTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        top.addView(lTv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView rTv = new TextView(this);
+        rTv.setText(readout);
+        rTv.setTextColor(COL_TEXT);
+        rTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        top.addView(rTv);
+        box.addView(top);
+
+        FrameLayout track = new FrameLayout(this);
+        track.setBackground(roundedRect(COL_BG, 0, dp(3)));
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(5));
+        trLp.topMargin = dp(8);
+
+        float clamped = Math.max(0.02f, Math.min(1f, usedRatio));
+        View fill = new View(this);
+        fill.setBackground(roundedRect(COL_ACCENT, 0, dp(3)));
+        LinearLayout barWrap = new LinearLayout(this);
+        barWrap.setOrientation(LinearLayout.HORIZONTAL);
+        barWrap.addView(fill, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, clamped));
+        barWrap.addView(new View(this), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f - clamped));
+        track.addView(barWrap, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        box.addView(track, trLp);
+        parent.addView(box);
+    }
+
+    private TextView makeActionButton(String text, int bgColor, int textColor) {
+        TextView btn = new TextView(this);
         btn.setText(text);
-        btn.setTextColor(Color.parseColor(fgHex));
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        btn.setTypeface(Typeface.DEFAULT_BOLD);
-        btn.setAllCaps(false);
-        btn.setPadding(dp(14), dp(8), dp(14), dp(8));
-        btn.setBackground(makeRoundedBg(bgHex, bgHex, 8));
+        btn.setTextColor(textColor);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        btn.setBackground(roundedRect(bgColor, 0, dp(8)));
+        btn.setPadding(dp(16), dp(9), dp(16), dp(9));
+        btn.setGravity(Gravity.CENTER);
         return btn;
     }
 
-    private GradientDrawable makeRoundedBg(String fillHex, String strokeHex, int radiusDp) {
+    private GradientDrawable roundedRect(int fill, int stroke, int radiusPx) {
         GradientDrawable d = new GradientDrawable();
-        d.setColor(Color.parseColor(fillHex));
-        d.setStroke(dp(1), Color.parseColor(strokeHex));
-        d.setCornerRadius(dp(radiusDp));
+        d.setColor(fill);
+        d.setCornerRadius(radiusPx);
+        if (stroke != 0) d.setStroke(dp(1), stroke);
         return d;
     }
 
-    private int dp(int value) {
-        return Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
+    private void clipRounded(View view, final int radiusPx) {
+        view.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View v, Outline outline) {
+                outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), radiusPx);
+            }
+        });
+        view.setClipToOutline(true);
+    }
+
+    private String makeInitials(String name) {
+        if (name == null || name.isEmpty()) return "VX";
+        String[] parts = name.trim().split("[\\s_\\-]+");
+        if (parts.length >= 2) {
+            return ("" + parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase(Locale.US);
+        }
+        return name.substring(0, Math.min(2, name.length())).toUpperCase(Locale.US);
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
     }
 }

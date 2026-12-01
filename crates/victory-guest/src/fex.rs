@@ -90,10 +90,27 @@ pub enum ExitReason {
     NotAttached,
 }
 
+/// Action returned by an HLE trap handler to FEXCore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HleStep {
+    /// Resume guest execution after writing `CpuContext::rax`.
+    Continue,
+    /// Stop guest execution with `code`.
+    Exit(u32),
+}
+
 /// Trait implemented by the native FEXCore C++ FFI bridge (and test doubles).
 pub trait JitBackend: Send {
     fn name(&self) -> &'static str;
     fn run_until_exit(&mut self, ctx: &mut CpuContext) -> Result<ExitReason>;
+    fn run_with_hle(
+        &mut self,
+        ctx: &mut CpuContext,
+        on_hle: &mut dyn FnMut(u32, &mut CpuContext) -> HleStep,
+    ) -> Result<ExitReason> {
+        let _ = on_hle;
+        self.run_until_exit(ctx)
+    }
 }
 
 /// Default backend used until `libFEXCore.a` is built and linked via CMake.
@@ -124,17 +141,20 @@ impl JitBackend for StubFexBackend {
 
 #[cfg(victory_fexcore)]
 mod native {
-    use std::ffi::{CString, c_char};
+    use std::ffi::{CString, c_char, c_void};
     use std::ptr::NonNull;
 
     use anyhow::{Result, bail};
 
-    use super::{CpuContext, ExitReason, FexConfig, JitBackend};
+    use super::{CpuContext, ExitReason, FexConfig, HleStep, JitBackend};
 
     #[repr(C)]
     struct VixemuFexHandle {
         _private: [u8; 0],
     }
+
+    type VixemuHleCallback =
+        unsafe extern "C" fn(userdata: *mut c_void, import_id: u32, ctx: *mut CpuContext) -> i32;
 
     unsafe extern "C" {
         fn vixemu_fex_create(
@@ -143,7 +163,36 @@ mod native {
             cache_dir: *const c_char,
         ) -> *mut VixemuFexHandle;
         fn vixemu_fex_run(handle: *mut VixemuFexHandle, ctx: *mut CpuContext) -> i32;
+        fn vixemu_fex_run_with_hle(
+            handle: *mut VixemuFexHandle,
+            ctx: *mut CpuContext,
+            cb: Option<VixemuHleCallback>,
+            userdata: *mut c_void,
+        ) -> i32;
         fn vixemu_fex_destroy(handle: *mut VixemuFexHandle);
+    }
+
+    struct CallbackBox<'a> {
+        func: &'a mut dyn FnMut(u32, &mut CpuContext) -> HleStep,
+    }
+
+    unsafe extern "C" fn hle_trampoline(
+        userdata: *mut c_void,
+        import_id: u32,
+        ctx: *mut CpuContext,
+    ) -> i32 {
+        if userdata.is_null() || ctx.is_null() {
+            return 2; // VIXEMU_EXIT_FAULT
+        }
+        let cb = unsafe { &mut *(userdata as *mut CallbackBox<'_>) };
+        let cpu = unsafe { &mut *ctx };
+        match (cb.func)(import_id, cpu) {
+            HleStep::Continue => 0, // VIXEMU_EXIT_HLE_CALL (resume)
+            HleStep::Exit(code) => {
+                cpu.exit_code = u64::from(code);
+                3 // VIXEMU_EXIT_THREAD_EXIT
+            }
+        }
     }
 
     /// Live FEXCore JIT backend backed by `libFEXCore.a` + `libvixemu_fex_shim.a`.
@@ -173,6 +222,26 @@ mod native {
         }
     }
 
+    fn decode_exit(code: i32, ctx: &CpuContext) -> ExitReason {
+        match code {
+            0 => ExitReason::HleCall {
+                stub_va: ctx.exit_addr,
+                args: ctx.win64_args(),
+            },
+            1 => ExitReason::Syscall {
+                number: ctx.exit_code,
+            },
+            2 => ExitReason::Fault {
+                addr: ctx.exit_addr,
+                rip: ctx.rip,
+            },
+            3 => ExitReason::ThreadExit {
+                code: ctx.exit_code as u32,
+            },
+            _ => ExitReason::NotAttached,
+        }
+    }
+
     impl JitBackend for NativeFexBackend {
         fn name(&self) -> &'static str {
             "fexcore-native"
@@ -180,23 +249,24 @@ mod native {
 
         fn run_until_exit(&mut self, ctx: &mut CpuContext) -> Result<ExitReason> {
             let code = unsafe { vixemu_fex_run(self.handle.as_ptr(), ctx as *mut CpuContext) };
-            Ok(match code {
-                0 => ExitReason::HleCall {
-                    stub_va: ctx.exit_addr,
-                    args: ctx.win64_args(),
-                },
-                1 => ExitReason::Syscall {
-                    number: ctx.exit_code,
-                },
-                2 => ExitReason::Fault {
-                    addr: ctx.exit_addr,
-                    rip: ctx.rip,
-                },
-                3 => ExitReason::ThreadExit {
-                    code: ctx.exit_code as u32,
-                },
-                _ => ExitReason::NotAttached,
-            })
+            Ok(decode_exit(code, ctx))
+        }
+
+        fn run_with_hle(
+            &mut self,
+            ctx: &mut CpuContext,
+            on_hle: &mut dyn FnMut(u32, &mut CpuContext) -> HleStep,
+        ) -> Result<ExitReason> {
+            let mut boxed = CallbackBox { func: on_hle };
+            let code = unsafe {
+                vixemu_fex_run_with_hle(
+                    self.handle.as_ptr(),
+                    ctx as *mut CpuContext,
+                    Some(hle_trampoline),
+                    (&mut boxed as *mut CallbackBox<'_>).cast::<c_void>(),
+                )
+            };
+            Ok(decode_exit(code, ctx))
         }
     }
 

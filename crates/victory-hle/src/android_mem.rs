@@ -4,6 +4,12 @@
 //! `VirtualFree` (`MEM_DECOMMIT`, `MEM_RELEASE`), and `VirtualProtect` under an
 //! explicit [`VmBudget`] so guest allocations stay strictly bounded on a 16 GB
 //! shared-memory Android device with 4 KiB kernel pages.
+//!
+//! On Android (`target_os = "android"`), regions are backed by real OS `mmap` /
+//! `mprotect` / `munmap` pages so FEXCore executes directly out of guest VA
+//! space. On desktop test hosts, committed regions are backed by an in-process
+//! byte buffer so unit tests validate PE loading, relocations, IAT patching,
+//! and TEB initialization without touching host virtual memory.
 
 use std::collections::BTreeMap;
 use std::io::{self, Error, ErrorKind};
@@ -13,6 +19,101 @@ pub const PAGE_SIZE: u64 = 4096;
 
 /// 64 KiB allocation granularity used by Win32 / Xbox `VirtualAlloc`.
 pub const ALLOC_GRANULARITY: u64 = 65_536;
+
+#[cfg(target_os = "android")]
+mod os_mem {
+    use std::ffi::c_void;
+    use std::io::{self, Error};
+
+    use super::Protect;
+
+    const PROT_NONE: i32 = 0x0;
+    const PROT_READ: i32 = 0x1;
+    const PROT_WRITE: i32 = 0x2;
+    const PROT_EXEC: i32 = 0x4;
+
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, length: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
+
+    pub fn to_prot(p: Protect) -> i32 {
+        match p {
+            Protect::NoAccess => PROT_NONE,
+            Protect::ReadOnly => PROT_READ,
+            Protect::ReadWrite => PROT_READ | PROT_WRITE,
+            Protect::ExecuteRead => PROT_READ | PROT_EXEC,
+            Protect::ExecuteReadWrite => PROT_READ | PROT_WRITE | PROT_EXEC,
+        }
+    }
+
+    pub fn reserve(preferred: Option<u64>, size: u64) -> io::Result<u64> {
+        let len = usize::try_from(size)
+            .map_err(|_| Error::new(io::ErrorKind::InvalidInput, "mmap size overflow"))?;
+        let map_failed = usize::MAX as *mut c_void;
+        if let Some(addr) = preferred {
+            let ptr = unsafe {
+                mmap(
+                    addr as *mut c_void,
+                    len,
+                    PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if ptr != map_failed && (ptr as u64) == addr {
+                return Ok(addr);
+            }
+            if ptr != map_failed {
+                let _ = unsafe { munmap(ptr, len) };
+            }
+            return Err(Error::last_os_error());
+        }
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == map_failed {
+            return Err(Error::last_os_error());
+        }
+        Ok(ptr as u64)
+    }
+
+    pub fn protect(base: u64, size: u64, prot: Protect) -> io::Result<()> {
+        let len = usize::try_from(size)
+            .map_err(|_| Error::new(io::ErrorKind::InvalidInput, "mprotect size overflow"))?;
+        let rc = unsafe { mprotect(base as *mut c_void, len, to_prot(prot)) };
+        if rc != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn release(base: u64, size: u64) {
+        if let Ok(len) = usize::try_from(size) {
+            let _ = unsafe { munmap(base as *mut c_void, len) };
+        }
+    }
+}
 
 /// Explicit virtual memory ceilings preventing runaway guest commits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +151,31 @@ pub enum Protect {
     ReadWrite,
     ExecuteRead,
     ExecuteReadWrite,
+}
+
+impl Protect {
+    /// Converts Win32 `PAGE_*` flags to [`Protect`].
+    pub const fn from_win32(flags: u32) -> Self {
+        match flags & 0xFF {
+            0x01 => Self::NoAccess,
+            0x02 => Self::ReadOnly,
+            0x04 | 0x08 => Self::ReadWrite,
+            0x10 | 0x20 => Self::ExecuteRead,
+            0x40 | 0x80 => Self::ExecuteReadWrite,
+            _ => Self::ReadWrite,
+        }
+    }
+
+    /// Converts [`Protect`] back to Win32 `PAGE_*` flags.
+    pub const fn to_win32(self) -> u32 {
+        match self {
+            Self::NoAccess => 0x01,
+            Self::ReadOnly => 0x02,
+            Self::ReadWrite => 0x04,
+            Self::ExecuteRead => 0x20,
+            Self::ExecuteReadWrite => 0x40,
+        }
+    }
 }
 
 /// Reservation / commit state of a tracked virtual memory region.
@@ -102,6 +228,8 @@ pub struct VirtualMemory {
     reserved_bytes: u64,
     committed_bytes: u64,
     regions: BTreeMap<u64, VmRegion>,
+    #[cfg(not(target_os = "android"))]
+    backing: BTreeMap<u64, Vec<u8>>,
 }
 
 impl VirtualMemory {
@@ -116,6 +244,8 @@ impl VirtualMemory {
             reserved_bytes: 0,
             committed_bytes: 0,
             regions: BTreeMap::new(),
+            #[cfg(not(target_os = "android"))]
+            backing: BTreeMap::new(),
         }
     }
 
@@ -223,9 +353,32 @@ impl VirtualMemory {
                         format!("preferred range {addr:#x}..{end:#x} overlaps an existing region"),
                     ));
                 }
-                addr
+                #[cfg(target_os = "android")]
+                {
+                    os_mem::reserve(Some(addr), aligned_size)?
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    addr
+                }
             }
-            None => self.find_free_base(aligned_size)?,
+            None => {
+                #[cfg(target_os = "android")]
+                {
+                    let hint = self.find_free_base(aligned_size).ok();
+                    if let Some(candidate) = hint
+                        && let Ok(mapped) = os_mem::reserve(Some(candidate), aligned_size)
+                    {
+                        mapped
+                    } else {
+                        os_mem::reserve(None, aligned_size)?
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.find_free_base(aligned_size)?
+                }
+            }
         };
 
         self.regions.insert(
@@ -289,6 +442,20 @@ impl VirtualMemory {
                 ),
             ));
         }
+
+        #[cfg(target_os = "android")]
+        os_mem::protect(base, new_region_commit, protect)?;
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let target_len = usize::try_from(new_region_commit)
+                .map_err(|_| Error::new(ErrorKind::OutOfMemory, "backing size overflow"))?;
+            let buf = self.backing.entry(base).or_default();
+            if buf.len() < target_len {
+                buf.resize(target_len, 0);
+            }
+        }
+
         region.committed = new_region_commit;
         region.state = RegionState::Committed;
         region.protect = protect;
@@ -305,6 +472,14 @@ impl VirtualMemory {
                 format!("no region with base {base:#x}"),
             ));
         };
+        #[cfg(target_os = "android")]
+        if region.committed > 0 {
+            os_mem::protect(base, region.size, Protect::NoAccess)?;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.backing.remove(&base);
+        }
         self.committed_bytes = self.committed_bytes.saturating_sub(region.committed);
         region.committed = 0;
         region.state = RegionState::Reserved;
@@ -320,6 +495,12 @@ impl VirtualMemory {
                 format!("no region with base {base:#x}"),
             ));
         };
+        #[cfg(target_os = "android")]
+        os_mem::release(region.base, region.size);
+        #[cfg(not(target_os = "android"))]
+        {
+            self.backing.remove(&base);
+        }
         self.reserved_bytes = self.reserved_bytes.saturating_sub(region.size);
         self.committed_bytes = self.committed_bytes.saturating_sub(region.committed);
         Ok(())
@@ -340,6 +521,10 @@ impl VirtualMemory {
                 format!("address {addr:#x} is unmapped"),
             ));
         }
+        #[cfg(target_os = "android")]
+        if region.committed > 0 {
+            os_mem::protect(region.base, region.committed, protect)?;
+        }
         let prev = region.protect;
         region.protect = protect;
         Ok(prev)
@@ -353,6 +538,142 @@ impl VirtualMemory {
         }
         let (_, region) = self.regions.range(..=addr).next_back()?;
         region.contains(addr).then_some(region)
+    }
+
+    /// Writes `data` into a committed guest address range.
+    pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let len = data.len() as u64;
+        let end = addr
+            .checked_add(len)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "write range overflow"))?;
+        let Some((&base, region)) = self.regions.range(..=addr).next_back() else {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("write address {addr:#x} is unmapped"),
+            ));
+        };
+        if region.state != RegionState::Committed || end > base + region.committed {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!("write range {addr:#x}..{end:#x} is not committed"),
+            ));
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            let prev = region.protect;
+            let needs_rw = matches!(prev, Protect::NoAccess | Protect::ReadOnly | Protect::ExecuteRead);
+            if needs_rw {
+                os_mem::protect(base, region.committed, Protect::ReadWrite)?;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len());
+            }
+            if needs_rw {
+                os_mem::protect(base, region.committed, prev)?;
+            }
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let offset = (addr - base) as usize;
+            let buf = self
+                .backing
+                .get_mut(&base)
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "missing backing buffer"))?;
+            buf[offset..offset + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    /// Reads bytes from a committed guest address range into `out`.
+    pub fn read_bytes(&self, addr: u64, out: &mut [u8]) -> io::Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let len = out.len() as u64;
+        let end = addr
+            .checked_add(len)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "read range overflow"))?;
+        let Some((&base, region)) = self.regions.range(..=addr).next_back() else {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("read address {addr:#x} is unmapped"),
+            ));
+        };
+        if region.state != RegionState::Committed || end > base + region.committed {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!("read range {addr:#x}..{end:#x} is not committed"),
+            ));
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            unsafe {
+                std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len());
+            }
+            Ok(())
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let offset = (addr - base) as usize;
+            let buf = self
+                .backing
+                .get(&base)
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, "missing backing buffer"))?;
+            out.copy_from_slice(&buf[offset..offset + out.len()]);
+            Ok(())
+        }
+    }
+
+    pub fn write_u64(&mut self, addr: u64, value: u64) -> io::Result<()> {
+        self.write_bytes(addr, &value.to_le_bytes())
+    }
+
+    pub fn read_u64(&self, addr: u64) -> io::Result<u64> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    pub fn write_u32(&mut self, addr: u64, value: u32) -> io::Result<()> {
+        self.write_bytes(addr, &value.to_le_bytes())
+    }
+
+    pub fn read_u32(&self, addr: u64) -> io::Result<u32> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Reads a NUL-terminated UTF-16LE string from guest memory (capped at `max_chars`).
+    pub fn read_utf16_z(&self, addr: u64, max_chars: usize) -> io::Result<String> {
+        let mut units = Vec::new();
+        for i in 0..max_chars {
+            let mut b = [0u8; 2];
+            self.read_bytes(addr + (i as u64) * 2, &mut b)?;
+            let ch = u16::from_le_bytes(b);
+            if ch == 0 {
+                break;
+            }
+            units.push(ch);
+        }
+        Ok(String::from_utf16_lossy(&units))
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for VirtualMemory {
+    fn drop(&mut self) {
+        for region in self.regions.values() {
+            os_mem::release(region.base, region.size);
+        }
     }
 }
 
@@ -372,6 +693,9 @@ mod tests {
         assert_eq!(vm.committed_bytes(), PAGE_SIZE);
         let region = vm.query(base + 128).unwrap();
         assert_eq!(region.state, RegionState::Committed);
+
+        vm.write_u64(base + 16, 0xDEAD_BEEF_CAFE_BABE).unwrap();
+        assert_eq!(vm.read_u64(base + 16).unwrap(), 0xDEAD_BEEF_CAFE_BABE);
 
         let prev = vm.protect(base, Protect::ExecuteRead).unwrap();
         assert_eq!(prev, Protect::ReadWrite);

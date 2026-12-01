@@ -3,16 +3,104 @@
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/CoreState.h>
 #include <FEXCore/Core/HostFeatures.h>
+#include <FEXCore/Core/SignalDelegator.h>
 #include <FEXCore/Core/X86Enums.h>
+#include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Config/Config.h>
 
+#include <csetjmp>
 #include <memory>
+#include <optional>
 #include <string>
+
+namespace {
+
+thread_local sigjmp_buf* g_exit_jmp = nullptr;
+thread_local int32_t g_exit_reason = VIXEMU_EXIT_THREAD_EXIT;
+thread_local VixemuCpuContext* g_active_ctx = nullptr;
+thread_local VixemuHleCallback g_active_cb = nullptr;
+thread_local void* g_active_userdata = nullptr;
+
+void copy_state_to_ctx(const FEXCore::Core::CPUState& state, VixemuCpuContext* ctx) {
+    ctx->rax = state.gregs[FEXCore::X86State::REG_RAX];
+    ctx->rbx = state.gregs[FEXCore::X86State::REG_RBX];
+    ctx->rcx = state.gregs[FEXCore::X86State::REG_RCX];
+    ctx->rdx = state.gregs[FEXCore::X86State::REG_RDX];
+    ctx->rsi = state.gregs[FEXCore::X86State::REG_RSI];
+    ctx->rdi = state.gregs[FEXCore::X86State::REG_RDI];
+    ctx->rbp = state.gregs[FEXCore::X86State::REG_RBP];
+    ctx->rsp = state.gregs[FEXCore::X86State::REG_RSP];
+    ctx->r8 = state.gregs[FEXCore::X86State::REG_R8];
+    ctx->r9 = state.gregs[FEXCore::X86State::REG_R9];
+    ctx->r10 = state.gregs[FEXCore::X86State::REG_R10];
+    ctx->r11 = state.gregs[FEXCore::X86State::REG_R11];
+    ctx->r12 = state.gregs[FEXCore::X86State::REG_R12];
+    ctx->r13 = state.gregs[FEXCore::X86State::REG_R13];
+    ctx->r14 = state.gregs[FEXCore::X86State::REG_R14];
+    ctx->r15 = state.gregs[FEXCore::X86State::REG_R15];
+    ctx->rip = state.rip;
+    ctx->gs_base = state.gs_cached;
+    ctx->fs_base = state.fs_cached;
+}
+
+class VixemuSignalDelegator final : public FEXCore::SignalDelegator {
+public:
+    ~VixemuSignalDelegator() override = default;
+};
+
+class VixemuSyscallHandler final : public FEXCore::HLE::SyscallHandler {
+public:
+    ~VixemuSyscallHandler() override = default;
+
+    void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override {
+        if (Frame == nullptr || g_active_ctx == nullptr) {
+            return;
+        }
+        copy_state_to_ctx(Frame->State, g_active_ctx);
+        const uint32_t import_id = static_cast<uint32_t>(Frame->State.gregs[FEXCore::X86State::REG_R11]);
+
+        int32_t action = VIXEMU_EXIT_THREAD_EXIT;
+        if (g_active_cb != nullptr) {
+            action = g_active_cb(g_active_userdata, import_id, g_active_ctx);
+        }
+
+        Frame->State.gregs[FEXCore::X86State::REG_RAX] = g_active_ctx->rax;
+
+        if (action == VIXEMU_EXIT_THREAD_EXIT || action == VIXEMU_EXIT_FAULT) {
+            g_exit_reason = action;
+            if (g_exit_jmp != nullptr) {
+                siglongjmp(*g_exit_jmp, 1);
+            }
+        }
+    }
+
+    FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(
+        FEXCore::Core::InternalThreadState*,
+        uint64_t Address
+    ) override {
+        return FEXCore::HLE::ExecutableRangeInfo{
+            .Base = Address & ~4095ULL,
+            .Size = 4096,
+            .Writable = false,
+        };
+    }
+
+    std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(
+        FEXCore::Core::InternalThreadState*,
+        uint64_t
+    ) override {
+        return std::nullopt;
+    }
+};
+
+} // namespace
 
 struct VixemuFexHandle {
     uint32_t page_size = 4096;
     bool multiblock = true;
     std::string cache_dir;
+    std::unique_ptr<VixemuSignalDelegator> signal_delegator;
+    std::unique_ptr<VixemuSyscallHandler> syscall_handler;
     fextl::unique_ptr<FEXCore::Context::Context> ctx;
 };
 
@@ -37,15 +125,28 @@ VixemuFexHandle* vixemu_fex_create(uint32_t page_size, int32_t multiblock, const
     features.SupportsAtomics = 1;
     features.SupportsCRC = 1;
 
+    h->signal_delegator = std::make_unique<VixemuSignalDelegator>();
+    h->syscall_handler = std::make_unique<VixemuSyscallHandler>();
     h->ctx = FEXCore::Context::Context::CreateNewContext(features);
-    if (!h->ctx || !h->ctx->InitCore()) {
+    if (!h->ctx) {
+        delete h;
+        return nullptr;
+    }
+    h->ctx->SetSignalDelegator(h->signal_delegator.get());
+    h->ctx->SetSyscallHandler(h->syscall_handler.get());
+    if (!h->ctx->InitCore()) {
         delete h;
         return nullptr;
     }
     return h;
 }
 
-int32_t vixemu_fex_run(VixemuFexHandle* handle, VixemuCpuContext* ctx) {
+int32_t vixemu_fex_run_with_hle(
+    VixemuFexHandle* handle,
+    VixemuCpuContext* ctx,
+    VixemuHleCallback cb,
+    void* userdata
+) {
     if (handle == nullptr || !handle->ctx || ctx == nullptr) {
         return VIXEMU_EXIT_FAULT;
     }
@@ -75,9 +176,30 @@ int32_t vixemu_fex_run(VixemuFexHandle* handle, VixemuCpuContext* ctx) {
     if (thread == nullptr) {
         return VIXEMU_EXIT_FAULT;
     }
-    handle->ctx->ExecuteThread(thread);
+
+    sigjmp_buf jmp_buf;
+    g_exit_jmp = &jmp_buf;
+    g_exit_reason = VIXEMU_EXIT_THREAD_EXIT;
+    g_active_ctx = ctx;
+    g_active_cb = cb;
+    g_active_userdata = userdata;
+
+    if (sigsetjmp(jmp_buf, 0) == 0) {
+        handle->ctx->ExecuteThread(thread);
+    }
+
+    int32_t result = g_exit_reason;
+    g_exit_jmp = nullptr;
+    g_active_ctx = nullptr;
+    g_active_cb = nullptr;
+    g_active_userdata = nullptr;
+
     handle->ctx->DestroyThread(thread);
-    return VIXEMU_EXIT_THREAD_EXIT;
+    return result;
+}
+
+int32_t vixemu_fex_run(VixemuFexHandle* handle, VixemuCpuContext* ctx) {
+    return vixemu_fex_run_with_hle(handle, ctx, nullptr, nullptr);
 }
 
 void vixemu_fex_destroy(VixemuFexHandle* handle) {
@@ -85,6 +207,8 @@ void vixemu_fex_destroy(VixemuFexHandle* handle) {
         return;
     }
     handle->ctx.reset();
+    handle->syscall_handler.reset();
+    handle->signal_delegator.reset();
     delete handle;
 }
 
