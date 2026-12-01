@@ -9,7 +9,7 @@ pub mod pe_map;
 pub mod teb;
 pub mod trampoline;
 
-pub use fex::{CpuContext, ExitReason, FexConfig, JitBackend, REQUIRED_PAGE_SIZE, StubFexBackend};
+pub use fex::{CpuContext, ExitReason, FexConfig, JitBackend, REQUIRED_PAGE_SIZE, StubFexBackend, create_backend, has_native_fexcore};
 pub use pe_map::{MappedImage, MappedImportSlot, MappedSection, map_image, section_protect};
 pub use teb::{DEFAULT_STACK_BYTES, GuestThread, MAX_GUEST_THREADS, TebOffsets, ThreadPool};
 pub use trampoline::{STUB_STRIDE, TrampolineEntry, TrampolineTable, Win64Args};

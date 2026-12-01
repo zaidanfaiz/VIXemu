@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use victory_gpu::vulkan::Budget;
 use victory_guest::{
     CpuContext, DEFAULT_STACK_BYTES, ExitReason, FexConfig, JitBackend, REQUIRED_PAGE_SIZE,
-    StubFexBackend, ThreadPool, TrampolineTable, map_image,
+    ThreadPool, TrampolineTable, create_backend, has_native_fexcore, map_image,
 };
 use victory_hle::android_d3d12::D3d12DeviceBridge;
 use victory_hle::android_io::VirtualMount;
@@ -31,7 +31,7 @@ pub struct GuestSession {
     pub _trampolines: Option<TrampolineTable>,
     pub _threads: ThreadPool,
     pub _d3d12: D3d12DeviceBridge,
-    pub _jit: Option<StubFexBackend>,
+    pub _jit: Option<Box<dyn JitBackend>>,
 }
 
 impl GuestSession {
@@ -63,7 +63,8 @@ impl GuestSession {
             multiblock: true,
             code_cache_dir: cache_dir.join("fex-cache"),
         };
-        let mut jit = StubFexBackend::new(fex_cfg).ok();
+        tracing::info!(native_fexcore = has_native_fexcore(), "initializing JIT backend");
+        let mut jit = create_backend(fex_cfg).ok();
 
         let Some(path) = exe_path else {
             tracing::info!(
