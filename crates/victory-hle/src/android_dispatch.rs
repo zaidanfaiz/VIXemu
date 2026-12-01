@@ -94,7 +94,10 @@ pub struct HleDispatcher {
     env_w_va: u64,
     crt_globals_va: u64,
     xgr_com_va: u64,
-    tls_slots: Vec<Option<u64>>,
+    tls_slots: Vec<bool>,
+    tls_values: HashMap<(std::thread::ThreadId, usize), u64>,
+    host_tid_map: HashMap<std::thread::ThreadId, u32>,
+    next_host_tid: u32,
     heap_allocs: HashMap<u64, u64>,
     file_offsets: HashMap<u64, u64>,
     finds: HashMap<u64, FindState>,
@@ -131,6 +134,9 @@ impl HleDispatcher {
             crt_globals_va: 0,
             xgr_com_va: 0,
             tls_slots: Vec::new(),
+            tls_values: HashMap::new(),
+            host_tid_map: HashMap::new(),
+            next_host_tid: 1,
             heap_allocs: HashMap::new(),
             file_offsets: HashMap::new(),
             finds: HashMap::new(),
@@ -288,6 +294,17 @@ impl HleDispatcher {
         page
     }
 
+    fn current_guest_tid(&mut self) -> u32 {
+        let cur = std::thread::current().id();
+        if let Some(&tid) = self.host_tid_map.get(&cur) {
+            return tid;
+        }
+        let tid = self.next_host_tid;
+        self.next_host_tid = self.next_host_tid.wrapping_add(1).max(1);
+        self.host_tid_map.insert(cur, tid);
+        tid
+    }
+
     /// Dispatches a single imported `(dll, symbol)` call from x86-64 guest code.
     pub fn dispatch(&mut self, dll: &str, symbol: &str, args: HleCallArgs) -> HleOutcome {
         self.call_count += 1;
@@ -353,7 +370,7 @@ impl HleDispatcher {
             "GetCurrentProcess" => HleOutcome::Return(u64::MAX),
             "GetCurrentProcessId" => HleOutcome::Return(0x1000),
             "GetCurrentThread" => HleOutcome::Return(u64::MAX - 1),
-            "GetCurrentThreadId" => HleOutcome::Return(u64::from(self.main_tid)),
+            "GetCurrentThreadId" => HleOutcome::Return(u64::from(self.current_guest_tid())),
             "GetModuleHandleA" | "GetModuleHandleW" => {
                 if args.rcx == 0 {
                     return HleOutcome::Return(self.image_base);
@@ -600,7 +617,132 @@ impl HleDispatcher {
                 let r = (self.call_count.wrapping_mul(2_654_435_761) ^ 0x5A17_9E37) & 0xFFFF_FFFF;
                 HleOutcome::Return(r.max(1))
             }
-            "_register_thread_local_exe_atexit_callback" => HleOutcome::Return(0),
+            "_register_thread_local_exe_atexit_callback"
+            | "_set_invalid_parameter_handler"
+            | "_set_purecall_handler" => HleOutcome::Return(0),
+            "wcsrchr" => {
+                if args.rcx == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let target = args.rdx as u16;
+                let mut found = 0u64;
+                for i in 0..4096u64 {
+                    let addr = args.rcx + i * 2;
+                    let mut b = [0u8; 2];
+                    if self.vm.read_bytes(addr, &mut b).is_err() {
+                        break;
+                    }
+                    let ch = u16::from_le_bytes(b);
+                    if ch == target {
+                        found = addr;
+                    }
+                    if ch == 0 {
+                        break;
+                    }
+                }
+                HleOutcome::Return(found)
+            }
+            "wcschr" => {
+                if args.rcx == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let target = args.rdx as u16;
+                for i in 0..4096u64 {
+                    let addr = args.rcx + i * 2;
+                    let mut b = [0u8; 2];
+                    if self.vm.read_bytes(addr, &mut b).is_err() {
+                        break;
+                    }
+                    let ch = u16::from_le_bytes(b);
+                    if ch == target {
+                        return HleOutcome::Return(addr);
+                    }
+                    if ch == 0 {
+                        break;
+                    }
+                }
+                HleOutcome::Return(0)
+            }
+            "strrchr" => {
+                if args.rcx == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let target = args.rdx as u8;
+                let mut found = 0u64;
+                for i in 0..4096u64 {
+                    let addr = args.rcx + i;
+                    let mut b = [0u8; 1];
+                    if self.vm.read_bytes(addr, &mut b).is_err() {
+                        break;
+                    }
+                    if b[0] == target {
+                        found = addr;
+                    }
+                    if b[0] == 0 {
+                        break;
+                    }
+                }
+                HleOutcome::Return(found)
+            }
+            "strchr" => {
+                if args.rcx == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let target = args.rdx as u8;
+                for i in 0..4096u64 {
+                    let addr = args.rcx + i;
+                    let mut b = [0u8; 1];
+                    if self.vm.read_bytes(addr, &mut b).is_err() {
+                        break;
+                    }
+                    if b[0] == target {
+                        return HleOutcome::Return(addr);
+                    }
+                    if b[0] == 0 {
+                        break;
+                    }
+                }
+                HleOutcome::Return(0)
+            }
+            "RegisterAppStateChangeNotification"
+            | "RegisterAppConstrainedChangeNotification" => {
+                if args.r8 != 0 {
+                    let _ = self.vm.write_u64(args.r8, 0x7000_0001);
+                }
+                HleOutcome::Return(0)
+            }
+            "WSAStartup" => {
+                if args.rdx != 0 {
+                    let _ = self.vm.write_u32(args.rdx, 0x0202_0202);
+                }
+                HleOutcome::Return(0)
+            }
+            "#115" if dll.eq_ignore_ascii_case("WS2_32.dll") => {
+                if args.rdx != 0 {
+                    let _ = self.vm.write_u32(args.rdx, 0x0202_0202);
+                }
+                HleOutcome::Return(0)
+            }
+            "UuidCreate" | "UuidCreateSequential" => {
+                if args.rcx != 0 {
+                    let mut uuid = [0u8; 16];
+                    let seed = self.call_count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    uuid[0..8].copy_from_slice(&seed.to_le_bytes());
+                    uuid[8..16].copy_from_slice(&(seed ^ 0xA5A5_5A5A_1234_5678).to_le_bytes());
+                    uuid[6] = (uuid[6] & 0x0F) | 0x40; // version 4
+                    uuid[8] = (uuid[8] & 0x3F) | 0x80; // RFC 4122 variant
+                    let _ = self.vm.write_bytes(args.rcx, &uuid);
+                }
+                HleOutcome::Return(0)
+            }
+            "GetThreadGroupAffinity" => {
+                if args.rdx != 0 {
+                    let mut ga = [0u8; 16];
+                    ga[0..8].copy_from_slice(&0xFFu64.to_le_bytes());
+                    let _ = self.vm.write_bytes(args.rdx, &ga);
+                }
+                HleOutcome::Return(1)
+            }
             "_get_narrow_winmain_command_line" => {
                 HleOutcome::Return(self.ensure_crt_globals() + 0x070)
             }
@@ -852,31 +994,37 @@ impl HleDispatcher {
                 HleOutcome::Return(1)
             }
 
-            // --- TLS ---
-            "TlsAlloc" => {
+            // --- TLS / FLS (per-thread) ---
+            "TlsAlloc" | "FlsAlloc" => {
                 let idx = self.tls_slots.len() as u64;
-                self.tls_slots.push(Some(0));
+                self.tls_slots.push(true);
                 HleOutcome::Return(idx)
             }
-            "TlsGetValue" => {
-                let val = self
-                    .tls_slots
-                    .get(args.rcx as usize)
-                    .and_then(|s| *s)
-                    .unwrap_or(0);
+            "TlsGetValue" | "FlsGetValue" => {
+                let cur = std::thread::current().id();
+                let idx = args.rcx as usize;
+                let val = if self.tls_slots.get(idx).copied().unwrap_or(false) {
+                    self.tls_values.get(&(cur, idx)).copied().unwrap_or(0)
+                } else {
+                    0
+                };
                 HleOutcome::Return(val)
             }
-            "TlsSetValue" => {
-                if let Some(slot) = self.tls_slots.get_mut(args.rcx as usize) {
-                    *slot = Some(args.rdx);
+            "TlsSetValue" | "FlsSetValue" => {
+                let cur = std::thread::current().id();
+                let idx = args.rcx as usize;
+                if self.tls_slots.get(idx).copied().unwrap_or(false) {
+                    self.tls_values.insert((cur, idx), args.rdx);
                     HleOutcome::Return(1)
                 } else {
                     HleOutcome::Return(0)
                 }
             }
-            "TlsFree" => {
-                if let Some(slot) = self.tls_slots.get_mut(args.rcx as usize) {
-                    *slot = None;
+            "TlsFree" | "FlsFree" => {
+                let idx = args.rcx as usize;
+                if let Some(slot) = self.tls_slots.get_mut(idx) {
+                    *slot = false;
+                    self.tls_values.retain(|&(_, s), _| s != idx);
                     HleOutcome::Return(1)
                 } else {
                     HleOutcome::Return(0)
