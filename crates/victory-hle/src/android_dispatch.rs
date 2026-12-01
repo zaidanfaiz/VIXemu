@@ -241,9 +241,19 @@ impl HleDispatcher {
                 self.resumed_threads.insert(handle);
                 HleOutcome::Return(1)
             }
-            "SetThreadPriority" | "SetThreadAffinityMask" | "SetThreadDescription" | "SwitchToThread" => {
-                HleOutcome::Return(1)
-            }
+            "SetThreadPriority"
+            | "SetThreadAffinityMask"
+            | "SetThreadDescription"
+            | "SwitchToThread"
+            | "SetProcessPriorityBoost"
+            | "GetProcessPriorityBoost"
+            | "SetThreadPriorityBoost"
+            | "SetProcessAffinityMask"
+            | "GetProcessAffinityMask"
+            | "SetPriorityClass"
+            | "SetThreadIdealProcessor"
+            | "SetThreadGroupAffinity"
+            | "SetThreadExecutionState" => HleOutcome::Return(1),
             "GetCurrentProcess" => HleOutcome::Return(u64::MAX),
             "GetCurrentProcessId" => HleOutcome::Return(0x1000),
             "GetCurrentThread" => HleOutcome::Return(u64::MAX - 1),

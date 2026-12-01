@@ -3,6 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -199,6 +200,7 @@ fn set_status(slot: &Arc<Mutex<String>>, text: String) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_hle_and_spawn_threads(
     label: &str,
     import_id: u32,
@@ -209,6 +211,7 @@ fn dispatch_hle_and_spawn_threads(
     jit: &Arc<dyn JitBackend>,
     log_path: &Arc<PathBuf>,
     status: &Arc<Mutex<String>>,
+    seen_unimpl: &Arc<Mutex<HashSet<u32>>>,
 ) -> HleStep {
     let Some(entry) = tramps.lookup_by_id(import_id) else {
         append_log(
@@ -232,8 +235,14 @@ fn dispatch_hle_and_spawn_threads(
         };
         let prev_unimpl = hle.unimplemented_calls;
         let res = hle.dispatch(&entry.dll, &entry.symbol, args);
-        if hle.call_count <= 48 || hle.unimplemented_calls > prev_unimpl {
-            let tag = if hle.unimplemented_calls > prev_unimpl { "UNIMPL" } else { "HLE" };
+        let is_unimpl = hle.unimplemented_calls > prev_unimpl;
+        let first_unimpl = is_unimpl
+            && seen_unimpl
+                .lock()
+                .map(|mut s| s.insert(import_id))
+                .unwrap_or(false);
+        if hle.call_count <= 64 || first_unimpl {
+            let tag = if is_unimpl { "UNIMPL" } else { "HLE" };
             append_log(
                 log_path,
                 &format!(
@@ -249,7 +258,7 @@ fn dispatch_hle_and_spawn_threads(
         (res, newly_queued, hle.call_count, hle.active_threads)
     };
 
-    if call_count % 32 == 0 || call_count <= 5 {
+    if call_count <= 32 || (call_count <= 1024 && call_count % 32 == 0) || call_count % 512 == 0 {
         set_status(status, format!("{label}:RUN CALLS:{call_count} TH:{active_threads}"));
     }
 
@@ -263,6 +272,7 @@ fn dispatch_hle_and_spawn_threads(
             Arc::clone(jit),
             Arc::clone(log_path),
             Arc::clone(status),
+            Arc::clone(seen_unimpl),
         );
     }
 
@@ -285,6 +295,7 @@ fn spawn_guest_worker_thread(
     jit: Arc<dyn JitBackend>,
     log_path: Arc<PathBuf>,
     status: Arc<Mutex<String>>,
+    seen_unimpl: Arc<Mutex<HashSet<u32>>>,
 ) {
     let _ = thread::Builder::new()
         .name(format!("vixemu-t{}", pt.tid))
@@ -328,7 +339,7 @@ fn spawn_guest_worker_thread(
             };
             let _ = jit.run_thread_with_hle(&mut ctx, &mut |id, c| {
                 dispatch_hle_and_spawn_threads(
-                    &label, id, c, &hle_arc, &tramps, &threads, &jit, &log_path, &status,
+                    &label, id, c, &hle_arc, &tramps, &threads, &jit, &log_path, &status, &seen_unimpl,
                 )
             });
             if let (Ok(mut hle), Ok(mut tp)) = (hle_arc.lock(), threads.lock()) {
@@ -429,6 +440,7 @@ fn run_guest_main(
     let tramps_arc = Arc::new(tramps);
     let threads_arc = Arc::new(Mutex::new(threads));
     let log_arc = Arc::new(log_path.to_path_buf());
+    let seen_unimpl = Arc::new(Mutex::new(HashSet::new()));
 
     let mut ctx = CpuContext {
         rip: mapped.entry_va,
@@ -454,7 +466,7 @@ fn run_guest_main(
 
     let outcome = jit.run_thread_with_hle(&mut ctx, &mut |id, c| {
         dispatch_hle_and_spawn_threads(
-            label, id, c, &hle_arc, &tramps_arc, &threads_arc, &jit, &log_arc, status,
+            label, id, c, &hle_arc, &tramps_arc, &threads_arc, &jit, &log_arc, status, &seen_unimpl,
         )
     });
 
