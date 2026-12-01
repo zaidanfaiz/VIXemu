@@ -85,8 +85,12 @@ try {
         throw "libvictory_android.so is not 16 KB page aligned:`n$($misaligned -join "`n")"
     }
     $nm = Join-Path $env:VICTORY_NDK_BIN 'llvm-nm.exe'
-    if (-not ((& $nm -D --defined-only $staged) -match '\bandroid_main\b')) {
+    $exported = & $nm -D --defined-only $staged
+    if (-not ($exported -match '\bandroid_main\b')) {
         throw "android_main is not exported from the stripped library"
+    }
+    if (-not ($exported -match '\bANativeActivity_onCreate\b')) {
+        throw "ANativeActivity_onCreate is not exported from the stripped library (NativeActivity would crash!)"
     }
     $missingFex = & $nm -D -u $staged | Select-String 'FEXCore|vixemu_fex_|_ZN3fmt|XXH|cephes'
     if ($missingFex) {
