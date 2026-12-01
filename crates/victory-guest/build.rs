@@ -30,6 +30,7 @@ fn main() {
         return;
     }
 
+    println!("cargo:rerun-if-changed={}", dir.display());
     println!("cargo:rustc-cfg=victory_fexcore");
     println!("cargo:rustc-link-search=native={}", dir.display());
 
