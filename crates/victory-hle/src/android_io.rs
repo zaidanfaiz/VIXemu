@@ -160,7 +160,13 @@ impl VirtualMount {
 
     /// Resolves a console path like `G:\update\anim.rpf` to a safe host path.
     pub fn resolve(&self, console_path: &str) -> io::Result<PathBuf> {
-        let trimmed = console_path.trim();
+        let mut trimmed = console_path.trim();
+        for pfx in ["\\??\\", "\\?\\", "/??/", "/?/"] {
+            if let Some(rest) = trimmed.strip_prefix(pfx) {
+                trimmed = rest;
+                break;
+            }
+        }
         let bytes = trimmed.as_bytes();
         if bytes.len() < 2 || bytes[1] != b':' {
             return Err(Error::new(

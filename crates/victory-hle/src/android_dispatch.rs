@@ -221,10 +221,10 @@ impl HleDispatcher {
             return self.crt_globals_va;
         }
         if self.cmdline_a_va == 0 {
-            self.cmdline_a_va = self.alloc_guest_bytes(b"G:\\game.exe\0");
+            self.cmdline_a_va = self.alloc_guest_bytes(b"D:\\game.exe\0");
         }
         if self.cmdline_w_va == 0 {
-            let utf16: Vec<u8> = "G:\\game.exe\0"
+            let utf16: Vec<u8> = "D:\\game.exe\0"
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
@@ -577,7 +577,7 @@ impl HleDispatcher {
             }
             "GetCommandLineW" => {
                 if self.cmdline_w_va == 0 {
-                    let utf16: Vec<u8> = "G:\\game.exe\0"
+                    let utf16: Vec<u8> = "D:\\game.exe\0"
                         .encode_utf16()
                         .flat_map(u16::to_le_bytes)
                         .collect();
@@ -587,7 +587,7 @@ impl HleDispatcher {
             }
             "GetCommandLineA" => {
                 if self.cmdline_a_va == 0 {
-                    self.cmdline_a_va = self.alloc_guest_bytes(b"G:\\game.exe\0");
+                    self.cmdline_a_va = self.alloc_guest_bytes(b"D:\\game.exe\0");
                 }
                 HleOutcome::Return(self.cmdline_a_va)
             }
@@ -1120,7 +1120,7 @@ impl HleDispatcher {
                 HleOutcome::Return(self.ensure_crt_globals() + 0x078)
             }
             "GetModuleFileNameW" => {
-                let path_str = "G:\\game_scarlett_master.exe";
+                let path_str = "D:\\game_scarlett_master.exe";
                 let cap = args.r8 as usize;
                 if args.rdx != 0 && cap > 0 {
                     let units: Vec<u16> = path_str.encode_utf16().take(cap.saturating_sub(1)).collect();
@@ -1135,7 +1135,7 @@ impl HleDispatcher {
                 HleOutcome::Return(0)
             }
             "GetModuleFileNameA" => {
-                let path_bytes = b"G:\\game_scarlett_master.exe";
+                let path_bytes = b"D:\\game_scarlett_master.exe";
                 let cap = args.r8 as usize;
                 if args.rdx != 0 && cap > 0 {
                     let n = path_bytes.len().min(cap.saturating_sub(1));

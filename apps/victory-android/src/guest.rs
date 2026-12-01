@@ -474,8 +474,10 @@ fn run_guest_main(
     if let Some(dir) = &game_dir
         && dir.is_dir()
     {
-        hle.mount.mount('G', dir.clone());
-        append_log(log_path, &format!("Mounted G:\\ -> {} (zero-copy pread)", dir.display()));
+        for drv in ['G', 'D', 'T', 'C'] {
+            hle.mount.mount(drv, dir.clone());
+        }
+        append_log(log_path, &format!("Mounted G:/D:/T:/C: -> {} (zero-copy pread)", dir.display()));
     }
 
     let mapped = match map_image(&info, &mut hle.vm) {
