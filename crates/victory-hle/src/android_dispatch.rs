@@ -449,6 +449,63 @@ impl HleDispatcher {
             | "_lock_locales"
             | "_unlock_locales"
             | "_configthreadlocale" => HleOutcome::Return(0),
+            "memset" => {
+                let dst = args.rcx;
+                let val = (args.rdx & 0xFF) as u8;
+                let count = (args.r8 as usize).min(64 * 1024 * 1024);
+                if dst != 0 && count > 0 {
+                    let buf = vec![val; count];
+                    let _ = self.vm.write_bytes(dst, &buf);
+                }
+                HleOutcome::Return(dst)
+            }
+            "memcpy" | "memmove" => {
+                let dst = args.rcx;
+                let src = args.rdx;
+                let count = (args.r8 as usize).min(64 * 1024 * 1024);
+                if dst != 0 && src != 0 && count > 0 {
+                    let mut buf = vec![0u8; count];
+                    if self.vm.read_bytes(src, &mut buf).is_ok() {
+                        let _ = self.vm.write_bytes(dst, &buf);
+                    }
+                }
+                HleOutcome::Return(dst)
+            }
+            "memcmp" => {
+                let a = args.rcx;
+                let b = args.rdx;
+                let count = (args.r8 as usize).min(1024 * 1024);
+                if a != 0 && b != 0 && count > 0 {
+                    let mut ba = vec![0u8; count];
+                    let mut bb = vec![0u8; count];
+                    if self.vm.read_bytes(a, &mut ba).is_ok() && self.vm.read_bytes(b, &mut bb).is_ok() {
+                        let res = match ba.cmp(&bb) {
+                            std::cmp::Ordering::Less => (-1i64) as u64,
+                            std::cmp::Ordering::Equal => 0,
+                            std::cmp::Ordering::Greater => 1,
+                        };
+                        return HleOutcome::Return(res);
+                    }
+                }
+                HleOutcome::Return(0)
+            }
+            "strlen" => {
+                let s = self.read_cstr(args.rcx, 65536);
+                HleOutcome::Return(s.len() as u64)
+            }
+            "wcslen" => {
+                let s = self.vm.read_utf16_z(args.rcx, 65536).unwrap_or_default();
+                HleOutcome::Return(s.encode_utf16().count() as u64)
+            }
+            "RegOpenKeyA"
+            | "RegOpenKeyW"
+            | "RegOpenKeyExA"
+            | "RegOpenKeyExW"
+            | "RegQueryValueExA"
+            | "RegQueryValueExW"
+            | "RegGetValueA"
+            | "RegGetValueW" => HleOutcome::Return(2), // ERROR_FILE_NOT_FOUND
+            "RegCloseKey" => HleOutcome::Return(0),
             "InitializeSListHead" => {
                 if args.rcx != 0 {
                     let _ = self.vm.write_u64(args.rcx, 0);
