@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- The host needs Vulkan 1.1. A phone that reports no Vulkan device
+    <!-- The host needs Vulkan 1.1+. A phone that reports no Vulkan device
          cannot run this at all, so the store's filter is the honest one. -->
     <uses-feature
         android:name="android.hardware.vulkan.version"
@@ -11,13 +11,25 @@
     <application
         android:allowBackup="false"
         android:extractNativeLibs="false"
-        android:hasCode="false"
-        android:label="@string/app_name"
+        android:hasCode="true"
+        android:label="VIXemu"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
 
-        <!-- `NativeActivity` is the framework's own ANativeActivity: it loads
-             `libvictory_android.so` and calls the `android_main` symbol, so
-             the APK needs no Java or Kotlin of its own. -->
+        <!-- Console-style launcher GUI: device specs, compatibility meter,
+             GPU driver selector (System Adreno / Turnip), and .exe library. -->
+        <activity
+            android:name=".LauncherActivity"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode|smallestScreenSize|density"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Native Vulkan + virtual gamepad + guest runtime activity launched
+             from LauncherActivity. -->
         <activity
             android:name="android.app.NativeActivity"
             android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode|smallestScreenSize|density|navigation"
@@ -27,10 +39,6 @@
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="victory_android" />
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
         </activity>
     </application>
 

@@ -18,7 +18,7 @@ const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
     // The Android host's Gradle project: build scripts and their configuration
     // are source we wrote, and the manifest and resources are text.
-    "kts", "properties", "xml", "bat",
+    "kts", "properties", "xml", "bat", "java",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",

@@ -23,6 +23,7 @@
 
 mod boot;
 mod gamepad;
+mod guest;
 mod render;
 mod shader;
 mod title;
@@ -44,6 +45,7 @@ const POLL: Duration = Duration::from_millis(16);
 struct Host {
     window: Option<NativeWindow>,
     renderer: Option<Renderer>,
+    guest: Option<guest::GuestSession>,
     gamepad: gamepad::VirtualGamepad,
     resized: bool,
     running: bool,
@@ -54,6 +56,7 @@ impl Host {
         Host {
             window: None,
             renderer: None,
+            guest: None,
             gamepad: gamepad::VirtualGamepad::new(),
             resized: false,
             running: true,
@@ -118,6 +121,13 @@ impl Host {
                     height = extent.height,
                     "Vulkan host ready"
                 );
+                let session = guest::GuestSession::probe(
+                    &boot::launcher_config(),
+                    &boot::titles_dir(),
+                    boot::cache_dir(),
+                );
+                tracing::info!(status = %session.status_tag, "guest session initialized");
+                self.guest = Some(session);
                 self.renderer = Some(renderer);
                 self.window = Some(window);
             }

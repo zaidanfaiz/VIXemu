@@ -52,6 +52,20 @@ pub fn shader_dir() -> PathBuf {
         .map_or_else(|| PathBuf::from("/data/local/tmp"), |paths| paths.data.join("shaders"))
 }
 
+/// Where title `.exe` images live: `<app files>/victory/titles`.
+pub fn titles_dir() -> PathBuf {
+    PATHS
+        .get()
+        .map_or_else(|| PathBuf::from("/data/local/tmp"), |paths| paths.data.join("titles"))
+}
+
+/// Launcher selection file written by `LauncherActivity`: `<app files>/victory/launcher.cfg`.
+pub fn launcher_config() -> PathBuf {
+    PATHS
+        .get()
+        .map_or_else(|| PathBuf::from("/data/local/tmp/launcher.cfg"), |paths| paths.data.join("launcher.cfg"))
+}
+
 /// The cache root for this process: `<app files>/victory/cache`.
 pub fn cache_dir() -> &'static Path {
     PATHS

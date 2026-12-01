@@ -1246,6 +1246,9 @@ dependencies = [
  "victory-core",
  "victory-dxil",
  "victory-gpu",
+ "victory-guest",
+ "victory-hle",
+ "victory-pe",
  "victory-shader",
 ]
 
