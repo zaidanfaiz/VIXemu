@@ -31,11 +31,15 @@
 //! which is where [`crate::list`]'s put-pointer protocol lands on
 //! `VkCommandBuffer`.
 
+pub mod barrier;
+pub mod command;
 pub mod descriptor;
 pub mod image;
 pub mod pipeline;
 pub mod reflect;
 
+pub use barrier::{D3d12State, Mapping, Tracker};
+pub use command::{CommandList, ListState, Pool};
 pub use descriptor::{Heap, Layouts};
 pub use image::{Copy, Image, Texels};
 pub use pipeline::{
