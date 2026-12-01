@@ -414,7 +414,7 @@ fn blend_px(out: &mut [u8], w: i32, h: i32, x: i32, y: i32, rgba: [u8; 4]) {
     if x < 0 || y < 0 || x >= w || y >= h || rgba[3] == 0 {
         return;
     }
-    let idx = ((y * w + x) * 4) as usize;
+    let idx = (((h - 1 - y) * w + x) * 4) as usize;
     let sa = rgba[3] as u32;
     let da = out[idx + 3] as u32;
     let inv = 255 - sa;

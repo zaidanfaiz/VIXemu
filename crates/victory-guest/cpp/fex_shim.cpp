@@ -261,15 +261,47 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
     if (g_exit_jmp != nullptr) {
         uint64_t grip = g_active_ctx ? g_active_ctx->rip : 0;
         uint64_t grsp = g_active_ctx ? g_active_ctx->rsp : 0;
-        char buf[512];
+        uint32_t insn = 0;
+        uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0, x28 = 0, lr = 0, sp = 0;
+        const char* lr_sym = "unknown";
+#if defined(__aarch64__)
+        if (uctx != nullptr) {
+            const auto& mc = reinterpret_cast<ucontext_t*>(uctx)->uc_mcontext;
+            x0 = static_cast<uint64_t>(mc.regs[0]);
+            x1 = static_cast<uint64_t>(mc.regs[1]);
+            x2 = static_cast<uint64_t>(mc.regs[2]);
+            x3 = static_cast<uint64_t>(mc.regs[3]);
+            x28 = static_cast<uint64_t>(mc.regs[28]);
+            lr = static_cast<uint64_t>(mc.regs[30]);
+            sp = static_cast<uint64_t>(mc.sp);
+            if (pc >= 0x1000 && (pc & 3) == 0) {
+                insn = *reinterpret_cast<const uint32_t*>(pc);
+            }
+            Dl_info lr_dli{};
+            if (lr && dladdr(reinterpret_cast<void*>(lr), &lr_dli) && lr_dli.dli_sname) {
+                lr_sym = lr_dli.dli_sname;
+            }
+        }
+#endif
+        char buf[1024];
         int n = snprintf(buf, sizeof(buf),
-            "[GUEST FAULT] sig=%d pc=0x%llx addr=0x%llx guest_rip=0x%llx guest_rsp=0x%llx sym=%s\n",
+            "[GUEST FAULT] sig=%d pc=0x%llx insn=0x%08x addr=0x%llx guest_rip=0x%llx guest_rsp=0x%llx sym=%s\n"
+            "[GUEST REGS] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x28=0x%llx sp=0x%llx lr=0x%llx (%s)\n",
             sig,
             static_cast<unsigned long long>(pc),
+            insn,
             static_cast<unsigned long long>(addr),
             static_cast<unsigned long long>(grip),
             static_cast<unsigned long long>(grsp),
-            sym);
+            sym,
+            static_cast<unsigned long long>(x0),
+            static_cast<unsigned long long>(x1),
+            static_cast<unsigned long long>(x2),
+            static_cast<unsigned long long>(x3),
+            static_cast<unsigned long long>(x28),
+            static_cast<unsigned long long>(sp),
+            static_cast<unsigned long long>(lr),
+            lr_sym);
         if (n > 0) {
             int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (fd >= 0) {

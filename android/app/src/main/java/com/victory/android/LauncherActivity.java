@@ -177,7 +177,7 @@ public class LauncherActivity extends Activity {
         shell.setOrientation(LinearLayout.VERTICAL);
 
         shell.addView(buildTopBar(), new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(50)));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(56)));
 
         contentHost = new LinearLayout(this);
         contentHost.setOrientation(LinearLayout.VERTICAL);
@@ -195,7 +195,7 @@ public class LauncherActivity extends Activity {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(24), dp(4), dp(24), dp(0));
+        bar.setPadding(dp(28), dp(10), dp(28), dp(2));
 
         // Brand wordmark
         TextView brand = new TextView(this);
@@ -255,17 +255,21 @@ public class LauncherActivity extends Activity {
     private LinearLayout makeTab(String label, final int index) {
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setGravity(Gravity.CENTER);
-        wrap.setPadding(dp(12), dp(8), dp(12), 0);
+        wrap.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+        wrap.setPadding(dp(14), dp(4), dp(14), dp(4));
+        wrap.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT));
 
         TextView tv = new TextView(this);
         tv.setText(label);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tv.setSingleLine(true);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         tv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        wrap.addView(tv);
+        wrap.addView(tv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         View ind = new View(this);
-        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(24), dp(2));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(28), dp(2));
         ilp.topMargin = dp(6);
         wrap.addView(ind, ilp);
 
@@ -351,16 +355,19 @@ public class LauncherActivity extends Activity {
             title.setTextColor(COL_WHITE);
             title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
             title.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-            empty.addView(title);
+            title.setGravity(Gravity.CENTER);
+            empty.addView(title, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
             TextView sub = new TextView(this);
             sub.setText("Add a folder containing an Xbox GDK x86-64 executable, or run the built-in FEXCore self-test.");
             sub.setTextColor(COL_MUTED);
             sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            sub.setGravity(Gravity.CENTER);
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             slp.topMargin = dp(6);
-            slp.bottomMargin = dp(18);
+            slp.bottomMargin = dp(20);
             empty.addView(sub, slp);
 
             LinearLayout row = new LinearLayout(this);
@@ -536,11 +543,11 @@ public class LauncherActivity extends Activity {
         TextView label = new TextView(this);
         label.setText(cleanTitle(entry.title));
         label.setTextColor(COL_WHITE);
-        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         label.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        label.setMaxLines(1);
+        label.setMaxLines(2);
         label.setEllipsize(TextUtils.TruncateAt.END);
-        label.setPadding(dp(8), 0, dp(8), dp(6));
+        label.setPadding(dp(8), 0, dp(8), dp(7));
         tile.addView(label, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
@@ -553,7 +560,7 @@ public class LauncherActivity extends Activity {
             }
         });
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(92), dp(120));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(96), dp(124));
         lp.rightMargin = dp(10);
         tile.setLayoutParams(lp);
         return tile;
@@ -563,22 +570,29 @@ public class LauncherActivity extends Activity {
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.VERTICAL);
         tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(8), dp(8), dp(8), dp(8));
         tile.setBackground(roundedRect(Color.parseColor("#14FFFFFF"), COL_BORDER, dp(10)));
 
         TextView plus = new TextView(this);
         plus.setText("+");
         plus.setTextColor(COL_WHITE);
-        plus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        tile.addView(plus);
+        plus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        plus.setGravity(Gravity.CENTER);
+        tile.addView(plus, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         TextView lbl = new TextView(this);
-        lbl.setText("Add");
+        lbl.setText("Add Game");
         lbl.setTextColor(COL_MUTED);
         lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        tile.addView(lbl);
+        lbl.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        llp.topMargin = dp(4);
+        tile.addView(lbl, llp);
 
         tile.setOnClickListener(v -> openGameFolderPicker());
-        tile.setLayoutParams(new LinearLayout.LayoutParams(dp(92), dp(120)));
+        tile.setLayoutParams(new LinearLayout.LayoutParams(dp(96), dp(124)));
         return tile;
     }
 
@@ -1222,7 +1236,9 @@ public class LauncherActivity extends Activity {
 
     private String cleanTitle(String raw) {
         if (raw == null || raw.isEmpty()) return "Untitled";
-        return raw.replace('_', ' ').replace('.', ' ').trim();
+        return raw.replace('_', ' ')
+                .replaceAll("(?<=[A-Za-z0-9])\\.(?=[A-Za-z])", " ")
+                .trim();
     }
 
     private String makeInitials(String name) {
