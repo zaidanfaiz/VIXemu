@@ -213,3 +213,23 @@ void vixemu_fex_destroy(VixemuFexHandle* handle) {
 }
 
 }
+
+#if defined(__aarch64__)
+extern "C" void __clear_cache(void* start, void* end) {
+    uint64_t ctr_el0 = 0;
+    __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr_el0));
+    const uintptr_t dcache_line = 4ULL << ((ctr_el0 >> 16) & 0xF);
+    const uintptr_t icache_line = 4ULL << (ctr_el0 & 0xF);
+    uintptr_t s = reinterpret_cast<uintptr_t>(start);
+    uintptr_t e = reinterpret_cast<uintptr_t>(end);
+    for (uintptr_t addr = s & ~(dcache_line - 1); addr < e; addr += dcache_line) {
+        __asm__ __volatile__("dc cvau, %0" : : "r"(addr) : "memory");
+    }
+    __asm__ __volatile__("dsb ish" : : : "memory");
+    for (uintptr_t addr = s & ~(icache_line - 1); addr < e; addr += icache_line) {
+        __asm__ __volatile__("ic ivau, %0" : : "r"(addr) : "memory");
+    }
+    __asm__ __volatile__("dsb ish" : : : "memory");
+    __asm__ __volatile__("isb" : : : "memory");
+}
+#endif
