@@ -846,7 +846,7 @@ impl HleDispatcher {
                 }
                 let input_str = if cb_mb < 0 {
                     let mut s = self.read_cstr(src_va, 65536);
-                    s.push(' ');
+                    s.push('\0');
                     s
                 } else {
                     let len = (cb_mb as usize).min(65536);
@@ -882,7 +882,7 @@ impl HleDispatcher {
                 }
                 let input_str = if cch_wc < 0 {
                     let mut s = self.vm.read_utf16_z(src_va, 65536).unwrap_or_default();
-                    s.push(' ');
+                    s.push('\0');
                     s
                 } else {
                     let count = (cch_wc as usize).min(65536);

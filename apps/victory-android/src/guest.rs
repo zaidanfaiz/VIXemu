@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,7 @@ use victory_pe::ImageInfo;
 
 /// Upper safety ceiling for reading a PE executable into `ImageInfo::parse`.
 const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
+static POST_GI_TRACE: AtomicU32 = AtomicU32::new(0);
 
 /// Parsed launcher settings from `victory/launcher.cfg`.
 pub struct LauncherCfg {
@@ -281,8 +282,24 @@ fn dispatch_hle_and_spawn_threads(
                 | "XTaskQueueCreate"
                 | "XUserAddAsync"
         ) || (entry.symbol == "#1" && entry.dll.eq_ignore_ascii_case("GameInput.dll"));
-        if hle.call_count <= 64 || first_unimpl || (is_milestone && hle.call_count <= 200_000) {
-            let tag = if is_unimpl { "UNIMPL" } else if is_milestone && hle.call_count > 64 { "MILESTONE" } else { "HLE" };
+        if (entry.symbol == "#1" && entry.dll.eq_ignore_ascii_case("GameInput.dll"))
+            || entry.symbol == "GameInputCreate"
+        {
+            POST_GI_TRACE.store(150, Ordering::Relaxed);
+        }
+        let traced = POST_GI_TRACE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+            .is_ok();
+        if hle.call_count <= 64 || first_unimpl || traced || (is_milestone && hle.call_count <= 200_000) {
+            let tag = if is_unimpl {
+                "UNIMPL"
+            } else if is_milestone && hle.call_count > 64 {
+                "MILESTONE"
+            } else if traced && hle.call_count > 64 {
+                "TRACE"
+            } else {
+                "HLE"
+            };
             append_log(
                 log_path,
                 &format!(
