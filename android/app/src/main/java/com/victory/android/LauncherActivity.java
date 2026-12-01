@@ -56,6 +56,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * VIXemu Console Game Launcher.
@@ -113,6 +115,7 @@ public class LauncherActivity extends Activity {
     private String selectedGameDir = "";
     private String selectedExePath = "";
     private String selectedDriver = SYSTEM_DRIVER;
+    private String selectedDriverSo = "";
     private boolean fexMultiblock = true;
 
     // Navigation buttons + main body container
@@ -446,6 +449,26 @@ public class LauncherActivity extends Activity {
         });
         actions.addView(logsQuick, lqLp);
 
+        if (selected != null) {
+            TextView rmBtn = makeActionButton("Remove", COL_CARD, COL_SUBTEXT);
+            rmBtn.setBackground(roundedRect(0xAA171C27, COL_BORDER, dp(8)));
+            rmBtn.setPadding(dp(14), dp(11), dp(14), dp(11));
+            LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            rmLp.leftMargin = dp(10);
+            final String folderToRemove = selected.folder.getAbsolutePath();
+            rmBtn.setOnClickListener(v -> {
+                registeredFolders.remove(folderToRemove);
+                if (folderToRemove.equals(selectedGameDir)) {
+                    selectedGameDir = "";
+                    selectedExePath = "";
+                }
+                saveConfig();
+                renderCurrentTab();
+            });
+            actions.addView(rmBtn, rmLp);
+        }
+
         fg.addView(actions);
         hero.addView(fg, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, dp(220)));
@@ -597,6 +620,7 @@ public class LauncherActivity extends Activity {
 
             row.setOnClickListener(v -> {
                 selectedDriver = d;
+                selectedDriverSo = SYSTEM_DRIVER.equals(d) ? "" : findDriverSoFor(d);
                 saveConfig();
                 renderCurrentTab();
             });
@@ -1056,9 +1080,13 @@ public class LauncherActivity extends Activity {
                     byte[] buf = new byte[16384];
                     int n;
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    String extractedSo = extractTurnipSo(dst);
                     selectedDriver = name;
+                    selectedDriverSo = extractedSo != null ? extractedSo : "";
                     saveConfig();
-                    Toast.makeText(this, "Driver imported: " + name, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this,
+                            extractedSo != null ? "Turnip driver ready: " + name : "Driver imported: " + name,
+                            Toast.LENGTH_SHORT).show();
                     renderCurrentTab();
                 }
             } catch (Exception e) {
@@ -1100,6 +1128,58 @@ public class LauncherActivity extends Activity {
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    private String extractTurnipSo(File archive) {
+        String lower = archive.getName().toLowerCase(Locale.US);
+        if (lower.endsWith(".so")) {
+            return archive.getAbsolutePath();
+        }
+        if (!lower.endsWith(".zip")) {
+            return null;
+        }
+        File outDir = new File(driversDir, archive.getName() + "_unpacked");
+        //noinspection ResultOfMethodCallIgnored
+        outDir.mkdirs();
+        String foundSo = null;
+        try (ZipInputStream zin = new ZipInputStream(new FileInputStream(archive))) {
+            ZipEntry entry;
+            byte[] buf = new byte[16384];
+            while ((entry = zin.getNextEntry()) != null) {
+                if (entry.isDirectory()) continue;
+                String baseName = new File(entry.getName()).getName();
+                if (!baseName.toLowerCase(Locale.US).endsWith(".so")) continue;
+                File outFile = new File(outDir, baseName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    int n;
+                    while ((n = zin.read(buf)) > 0) fos.write(buf, 0, n);
+                }
+                if (foundSo == null || baseName.toLowerCase(Locale.US).contains("vulkan")) {
+                    foundSo = outFile.getAbsolutePath();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return foundSo;
+    }
+
+    private String findDriverSoFor(String driverName) {
+        File direct = new File(driversDir, driverName);
+        if (direct.isFile() && driverName.toLowerCase(Locale.US).endsWith(".so")) {
+            return direct.getAbsolutePath();
+        }
+        File unpacked = new File(driversDir, driverName + "_unpacked");
+        if (unpacked.isDirectory()) {
+            File[] files = unpacked.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".so")) {
+                        return f.getAbsolutePath();
+                    }
+                }
+            }
+        }
+        return direct.isFile() ? extractTurnipSo(direct) : "";
     }
 
     private List<String> listAvailableDrivers() {
@@ -1158,6 +1238,7 @@ public class LauncherActivity extends Activity {
                     case "game_dir": selectedGameDir = v; break;
                     case "exe": selectedExePath = v; break;
                     case "driver": if (!v.isEmpty()) selectedDriver = v; break;
+                    case "driver_so": selectedDriverSo = v; break;
                     case "multiblock": fexMultiblock = !"false".equalsIgnoreCase(v); break;
                     case "folder": if (!v.isEmpty()) registeredFolders.add(v); break;
                     default: break;
@@ -1172,6 +1253,7 @@ public class LauncherActivity extends Activity {
         sb.append("game_dir=").append(selectedGameDir).append('\n');
         sb.append("exe=").append(selectedExePath).append('\n');
         sb.append("driver=").append(selectedDriver).append('\n');
+        sb.append("driver_so=").append(selectedDriverSo).append('\n');
         sb.append("multiblock=").append(fexMultiblock).append('\n');
         for (String f : registeredFolders) {
             sb.append("folder=").append(f).append('\n');

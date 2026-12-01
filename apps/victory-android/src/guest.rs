@@ -1,33 +1,64 @@
 //! Connects `victory-guest`, `victory_hle::android_dispatch::HleDispatcher`,
-//! and FEXCore into the Android host on a dedicated guest worker thread.
-//!
-//! Reads `launcher.cfg` (`game_dir`, `exe`, `driver`, `multiblock`), mounts the
-//! game folder as virtual console drive `G:\` (zero-copy `pread` access to
-//! assets), maps and loads the PE32+ executable into real 4 KiB Android `mmap`
-//! memory, emits x86-64 import trampolines (`mov r11d, id; syscall; ret`),
-//! spawns the main thread TEB/TLS, and runs FEXCore on a background worker
-//! thread while recording a persistent `vixemu.log` downloadable from the app.
+//! and FEXCore into the Android host with real multi-threaded guest execution.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use victory_gpu::vulkan::Budget;
 use victory_guest::{
-    CpuContext, DEFAULT_STACK_BYTES, ExitReason, FexConfig, HleStep, REQUIRED_PAGE_SIZE,
-    ThreadPool, TrampolineTable, build_selftest_pe, create_backend, has_native_fexcore,
-    load_image_bytes, map_image,
+    CpuContext, DEFAULT_STACK_BYTES, ExitReason, FexConfig, HleStep, JitBackend,
+    REQUIRED_PAGE_SIZE, ThreadPool, TrampolineTable, build_selftest_pe, create_backend,
+    has_native_fexcore, load_image_bytes, map_image,
 };
-use victory_hle::android_dispatch::{HleCallArgs, HleDispatcher, HleOutcome};
+use victory_hle::android_dispatch::{HleCallArgs, HleDispatcher, HleOutcome, PendingThread};
 use victory_hle::android_io::IoBudget;
 use victory_hle::android_mem::VmBudget;
 use victory_pe::ImageInfo;
 
 /// Upper safety ceiling for reading a PE executable into `ImageInfo::parse`.
 const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Parsed launcher settings from `victory/launcher.cfg`.
+pub struct LauncherCfg {
+    pub game_dir: Option<PathBuf>,
+    pub exe: Option<PathBuf>,
+    pub driver: String,
+    pub driver_so: Option<PathBuf>,
+    pub multiblock: bool,
+}
+
+/// Reads `victory/launcher.cfg` written by `LauncherActivity`.
+pub fn read_launcher_cfg(path: &Path) -> LauncherCfg {
+    let mut cfg = LauncherCfg {
+        game_dir: None,
+        exe: None,
+        driver: "System Adreno Vulkan (Default)".to_owned(),
+        driver_so: None,
+        multiblock: true,
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return cfg;
+    };
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "game_dir" if !v.is_empty() => cfg.game_dir = Some(PathBuf::from(v)),
+            "exe" if !v.is_empty() => cfg.exe = Some(PathBuf::from(v)),
+            "driver" if !v.is_empty() => cfg.driver = v.to_owned(),
+            "driver_so" if !v.is_empty() => cfg.driver_so = Some(PathBuf::from(v)),
+            "multiblock" => cfg.multiblock = !v.eq_ignore_ascii_case("false"),
+            _ => {}
+        }
+    }
+    cfg
+}
 
 /// Live handle to the background guest execution worker thread.
 pub struct GuestSession {
@@ -48,12 +79,6 @@ impl GuestSession {
                 cfg.driver
             ),
         );
-        tracing::info!(
-            driver = %cfg.driver,
-            native_fexcore = has_native_fexcore(),
-            multiblock = cfg.multiblock,
-            "booting guest session"
-        );
 
         let exe_path = cfg
             .exe
@@ -71,37 +96,26 @@ impl GuestSession {
                     Ok(m) if m.len() <= MAX_EXE_BYTES => match fs::read(&path) {
                         Ok(b) => (name, b),
                         Err(err) => {
-                            let msg = format!("Failed reading {name}: {err}");
-                            tracing::warn!("{msg}");
-                            append_log(log_path, &msg);
+                            append_log(log_path, &format!("Failed reading {name}: {err}"));
                             return Self::idle("EXE:READERR");
                         }
                     },
                     Ok(m) => {
-                        let msg = format!("{name} exceeds mobile PE cap ({} bytes)", m.len());
-                        tracing::warn!("{msg}");
-                        append_log(log_path, &msg);
+                        append_log(log_path, &format!("{name} exceeds PE cap ({} B)", m.len()));
                         return Self::idle("EXE:TOOBIG");
                     }
                     Err(err) => {
-                        let msg = format!("Cannot stat {name}: {err}");
-                        tracing::warn!("{msg}");
-                        append_log(log_path, &msg);
+                        append_log(log_path, &format!("Cannot stat {name}: {err}"));
                         return Self::idle("EXE:ERR");
                     }
                 }
             }
             None if has_native_fexcore() => {
-                append_log(
-                    log_path,
-                    "No game .exe selected; running built-in x86-64 FEXCore self-test (GetCurrentThreadId -> VirtualAlloc -> ExitProcess)",
-                );
-                tracing::info!("no title .exe selected; running built-in x86-64 FEXCore self-test");
+                append_log(log_path, "No game .exe selected; running built-in x86-64 self-test");
                 ("SELFTEST".into(), build_selftest_pe())
             }
             None => {
                 append_log(log_path, "No game .exe found; running Vulkan host mode");
-                tracing::info!(dir = %titles_dir.display(), "no title .exe found; Vulkan + HUD host mode");
                 return Self::idle("EXE:NONE");
             }
         };
@@ -117,7 +131,7 @@ impl GuestSession {
         let worker = thread::Builder::new()
             .name("vixemu-guest".into())
             .spawn(move || {
-                run_guest_worker(
+                run_guest_main(
                     &label,
                     &pe_bytes,
                     game_dir,
@@ -136,7 +150,6 @@ impl GuestSession {
         }
     }
 
-    /// Returns the latest status string published by the background guest worker.
     pub fn current_status(&self) -> String {
         self.live_status
             .lock()
@@ -172,7 +185,145 @@ fn set_status(slot: &Arc<Mutex<String>>, text: String) {
     }
 }
 
-fn run_guest_worker(
+fn dispatch_hle_and_spawn_threads(
+    label: &str,
+    import_id: u32,
+    cpu: &mut CpuContext,
+    hle_arc: &Arc<Mutex<HleDispatcher>>,
+    tramps: &Arc<TrampolineTable>,
+    threads: &Arc<Mutex<ThreadPool>>,
+    jit: &Arc<dyn JitBackend>,
+    log_path: &Arc<PathBuf>,
+    status: &Arc<Mutex<String>>,
+) -> HleStep {
+    let Some(entry) = tramps.lookup_by_id(import_id) else {
+        append_log(
+            log_path,
+            &format!("FAULT: unknown trampoline id={import_id} rip={:#x}", cpu.rip),
+        );
+        return HleStep::Exit(1);
+    };
+
+    let args = HleCallArgs {
+        rcx: cpu.rcx,
+        rdx: cpu.rdx,
+        r8: cpu.r8,
+        r9: cpu.r9,
+        rsp: cpu.rsp,
+    };
+
+    let (res, spawned, call_count, active_threads) = {
+        let Ok(mut hle) = hle_arc.lock() else {
+            return HleStep::Exit(1);
+        };
+        let prev_unimpl = hle.unimplemented_calls;
+        let res = hle.dispatch(&entry.dll, &entry.symbol, args);
+        if hle.call_count <= 48 || hle.unimplemented_calls > prev_unimpl {
+            let tag = if hle.unimplemented_calls > prev_unimpl { "UNIMPL" } else { "HLE" };
+            append_log(
+                log_path,
+                &format!(
+                    "[{tag}] #{} {}!{}(rcx={:#x}, rdx={:#x}) -> {:?}",
+                    hle.call_count, entry.dll, entry.symbol, args.rcx, args.rdx, res
+                ),
+            );
+        }
+        let mut newly_queued = Vec::new();
+        while let Some(pt) = hle.pending_threads.pop_front() {
+            newly_queued.push(pt);
+        }
+        (res, newly_queued, hle.call_count, hle.active_threads)
+    };
+
+    if call_count % 32 == 0 || call_count <= 5 {
+        set_status(status, format!("{label}:RUN CALLS:{call_count} TH:{active_threads}"));
+    }
+
+    for pt in spawned {
+        spawn_guest_worker_thread(
+            label.to_owned(),
+            pt,
+            Arc::clone(hle_arc),
+            Arc::clone(tramps),
+            Arc::clone(threads),
+            Arc::clone(jit),
+            Arc::clone(log_path),
+            Arc::clone(status),
+        );
+    }
+
+    match res {
+        HleOutcome::Return(val) => {
+            cpu.rax = val;
+            HleStep::Continue
+        }
+        HleOutcome::ExitThread(code) | HleOutcome::ExitProcess(code) => HleStep::Exit(code),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_guest_worker_thread(
+    label: String,
+    pt: PendingThread,
+    hle_arc: Arc<Mutex<HleDispatcher>>,
+    tramps: Arc<TrampolineTable>,
+    threads: Arc<Mutex<ThreadPool>>,
+    jit: Arc<dyn JitBackend>,
+    log_path: Arc<PathBuf>,
+    status: Arc<Mutex<String>>,
+) {
+    let _ = thread::Builder::new()
+        .name(format!("vixemu-t{}", pt.tid))
+        .spawn(move || {
+            // Respect CREATE_SUSPENDED until ResumeThread marks handle active.
+            if pt.suspended {
+                for _ in 0..200 {
+                    let resumed = hle_arc
+                        .lock()
+                        .map(|h| h.resumed_threads.contains(&pt.handle))
+                        .unwrap_or(true);
+                    if resumed {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let stack_bytes = pt.stack_size.max(DEFAULT_STACK_BYTES);
+            let spawned = {
+                let Ok(mut hle) = hle_arc.lock() else { return };
+                let Ok(mut tp) = threads.lock() else { return };
+                tp.spawn(&mut hle.vm, stack_bytes).ok()
+            };
+            let Some(gt) = spawned else {
+                append_log(&log_path, &format!("[THREAD] Failed allocating stack/TEB for tid={}", pt.tid));
+                return;
+            };
+            append_log(
+                &log_path,
+                &format!(
+                    "[THREAD] Started guest worker tid={} entry={:#x} param={:#x}",
+                    gt.tid, pt.start_va, pt.param
+                ),
+            );
+            let mut ctx = CpuContext {
+                rip: pt.start_va,
+                rcx: pt.param,
+                rsp: gt.initial_rsp,
+                gs_base: gt.teb_va,
+                ..CpuContext::default()
+            };
+            let _ = jit.run_thread_with_hle(&mut ctx, &mut |id, c| {
+                dispatch_hle_and_spawn_threads(
+                    &label, id, c, &hle_arc, &tramps, &threads, &jit, &log_path, &status,
+                )
+            });
+            if let (Ok(mut hle), Ok(mut tp)) = (hle_arc.lock(), threads.lock()) {
+                let _ = tp.exit(gt.tid, &mut hle.vm);
+            }
+        });
+}
+
+fn run_guest_main(
     label: &str,
     pe_bytes: &[u8],
     game_dir: Option<PathBuf>,
@@ -184,9 +335,7 @@ fn run_guest_worker(
     let info = match ImageInfo::parse(pe_bytes) {
         Ok(i) => i,
         Err(err) => {
-            let msg = format!("{label}: invalid x86-64 PE32+ image: {err}");
-            tracing::warn!("{msg}");
-            append_log(log_path, &msg);
+            append_log(log_path, &format!("{label}: invalid x86-64 PE32+: {err}"));
             set_status(status, format!("{label}:BADPE"));
             return;
         }
@@ -197,17 +346,13 @@ fn run_guest_worker(
         && dir.is_dir()
     {
         hle.mount.mount('G', dir.clone());
-        let msg = format!("Mounted G:\\ -> {} (zero-copy pread)", dir.display());
-        tracing::info!("{msg}");
-        append_log(log_path, &msg);
+        append_log(log_path, &format!("Mounted G:\\ -> {} (zero-copy pread)", dir.display()));
     }
 
     let mapped = match map_image(&info, &mut hle.vm) {
         Ok(m) => m,
         Err(err) => {
-            let msg = format!("{label}: failed mapping PE32+: {err:#}");
-            tracing::warn!("{msg}");
-            append_log(log_path, &msg);
+            append_log(log_path, &format!("{label}: failed mapping PE32+: {err:#}"));
             set_status(status, format!("{label}:MAPERR"));
             return;
         }
@@ -218,9 +363,7 @@ fn run_guest_worker(
     let mut tramps = match TrampolineTable::new(&mut hle.vm, pages) {
         Ok(t) => t,
         Err(err) => {
-            let msg = format!("{label}: failed allocating trampolines: {err:#}");
-            tracing::warn!("{msg}");
-            append_log(log_path, &msg);
+            append_log(log_path, &format!("{label}: failed allocating trampolines: {err:#}"));
             set_status(status, format!("{label}:TRAMPERR"));
             return;
         }
@@ -229,9 +372,7 @@ fn run_guest_worker(
         let _ = tramps.register(&slot.dll, &slot.symbol, true);
     }
     if let Err(err) = tramps.emit_stubs(&mut hle.vm) {
-        let msg = format!("{label}: failed emitting trampoline stubs: {err:#}");
-        tracing::warn!("{msg}");
-        append_log(log_path, &msg);
+        append_log(log_path, &format!("{label}: failed emitting stubs: {err:#}"));
         set_status(status, format!("{label}:STUBERR"));
         return;
     }
@@ -239,9 +380,7 @@ fn run_guest_worker(
     let (relocs, patched) = match load_image_bytes(pe_bytes, &mapped, &mut hle.vm, &tramps) {
         Ok(counts) => counts,
         Err(err) => {
-            let msg = format!("{label}: failed loading PE bytes: {err:#}");
-            tracing::warn!("{msg}");
-            append_log(log_path, &msg);
+            append_log(log_path, &format!("{label}: failed loading PE bytes: {err:#}"));
             set_status(status, format!("{label}:LOADERR"));
             return;
         }
@@ -251,9 +390,7 @@ fn run_guest_worker(
     let main_thread = match threads.spawn(&mut hle.vm, DEFAULT_STACK_BYTES) {
         Ok(t) => t,
         Err(err) => {
-            let msg = format!("{label}: failed spawning guest thread: {err:#}");
-            tracing::warn!("{msg}");
-            append_log(log_path, &msg);
+            append_log(log_path, &format!("{label}: failed spawning main thread: {err:#}"));
             set_status(status, format!("{label}:THREADERR"));
             return;
         }
@@ -265,16 +402,19 @@ fn run_guest_worker(
         multiblock,
         code_cache_dir: cache_dir.join("fex-cache"),
     };
-    let mut jit = match create_backend(fex_cfg) {
+    let jit_box = match create_backend(fex_cfg) {
         Ok(j) => j,
         Err(err) => {
-            let msg = format!("{label}: failed creating JIT backend: {err:#}");
-            tracing::warn!("{msg}");
-            append_log(log_path, &msg);
+            append_log(log_path, &format!("{label}: failed creating JIT backend: {err:#}"));
             set_status(status, format!("{label}:NOJIT"));
             return;
         }
     };
+    let jit: Arc<dyn JitBackend> = Arc::from(jit_box);
+    let hle_arc = Arc::new(Mutex::new(hle));
+    let tramps_arc = Arc::new(tramps);
+    let threads_arc = Arc::new(Mutex::new(threads));
+    let log_arc = Arc::new(log_path.to_path_buf());
 
     let mut ctx = CpuContext {
         rip: mapped.entry_va,
@@ -296,54 +436,27 @@ fn run_guest_worker(
             patched
         ),
     );
-    set_status(status, format!("{label}:RUNNING"));
+    set_status(status, format!("{label}:RUN CALLS:0 TH:1"));
 
-    let outcome = jit.run_with_hle(&mut ctx, &mut |import_id, cpu| {
-        let Some(entry) = tramps.lookup_by_id(import_id) else {
-            append_log(
-                log_path,
-                &format!("FAULT: unknown trampoline id={import_id} rip={:#x}", cpu.rip),
-            );
-            return HleStep::Exit(1);
-        };
-        let args = HleCallArgs {
-            rcx: cpu.rcx,
-            rdx: cpu.rdx,
-            r8: cpu.r8,
-            r9: cpu.r9,
-            rsp: cpu.rsp,
-        };
-        let prev_unimpl = hle.unimplemented_calls;
-        let res = hle.dispatch(&entry.dll, &entry.symbol, args);
-        if hle.call_count <= 32 || hle.unimplemented_calls > prev_unimpl {
-            let tag = if hle.unimplemented_calls > prev_unimpl { "UNIMPL" } else { "HLE" };
-            append_log(
-                log_path,
-                &format!(
-                    "[{tag}] #{} {}!{}(rcx={:#x}, rdx={:#x}) -> {:?}",
-                    hle.call_count, entry.dll, entry.symbol, args.rcx, args.rdx, res
-                ),
-            );
-        }
-        match res {
-            HleOutcome::Return(val) => {
-                cpu.rax = val;
-                HleStep::Continue
-            }
-            HleOutcome::ExitProcess(code) => HleStep::Exit(code),
-        }
+    let outcome = jit.run_thread_with_hle(&mut ctx, &mut |id, c| {
+        dispatch_hle_and_spawn_threads(
+            label, id, c, &hle_arc, &tramps_arc, &threads_arc, &jit, &log_arc, status,
+        )
     });
 
+    let (calls, unimpl) = hle_arc
+        .lock()
+        .map(|h| (h.call_count, h.unimplemented_calls))
+        .unwrap_or((0, 0));
+
     let final_tag = match outcome {
-        Ok(ExitReason::ThreadExit { code }) => {
-            format!("{label}:OK CALLS:{} EXIT:{code}", hle.call_count)
-        }
+        Ok(ExitReason::ThreadExit { code }) => format!("{label}:OK CALLS:{calls} EXIT:{code}"),
         Ok(ExitReason::NotAttached) => format!("{label}:FEX_STUB"),
         Ok(ExitReason::Fault { addr, rip }) => {
             append_log(log_path, &format!("Guest fault at addr={addr:#x} rip={rip:#x}"));
-            format!("{label}:FAULT CALLS:{}", hle.call_count)
+            format!("{label}:FAULT CALLS:{calls}")
         }
-        Ok(other) => format!("{label}:{other:?} CALLS:{}", hle.call_count),
+        Ok(other) => format!("{label}:{other:?} CALLS:{calls}"),
         Err(err) => {
             append_log(log_path, &format!("JIT error: {err:#}"));
             format!("{label}:JITERR")
@@ -352,52 +465,9 @@ fn run_guest_worker(
 
     append_log(
         log_path,
-        &format!(
-            "Finished: {final_tag} (total_calls={}, unimplemented={})",
-            hle.call_count, hle.unimplemented_calls
-        ),
-    );
-    tracing::info!(
-        exe = label,
-        status = %final_tag,
-        calls = hle.call_count,
-        unimplemented = hle.unimplemented_calls,
-        "guest execution finished"
+        &format!("Finished: {final_tag} (total_calls={calls}, unimplemented={unimpl})"),
     );
     set_status(status, final_tag);
-}
-
-struct LauncherCfg {
-    game_dir: Option<PathBuf>,
-    exe: Option<PathBuf>,
-    driver: String,
-    multiblock: bool,
-}
-
-fn read_launcher_cfg(path: &Path) -> LauncherCfg {
-    let mut cfg = LauncherCfg {
-        game_dir: None,
-        exe: None,
-        driver: "System Adreno Vulkan (Default)".to_owned(),
-        multiblock: true,
-    };
-    let Ok(text) = fs::read_to_string(path) else {
-        return cfg;
-    };
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let v = v.trim();
-        match k.trim() {
-            "game_dir" if !v.is_empty() => cfg.game_dir = Some(PathBuf::from(v)),
-            "exe" if !v.is_empty() => cfg.exe = Some(PathBuf::from(v)),
-            "driver" if !v.is_empty() => cfg.driver = v.to_owned(),
-            "multiblock" => cfg.multiblock = !v.eq_ignore_ascii_case("false"),
-            _ => {}
-        }
-    }
-    cfg
 }
 
 fn find_first_exe(dir: &Path) -> Option<PathBuf> {

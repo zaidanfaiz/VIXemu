@@ -118,8 +118,14 @@ impl Host {
             height = window.height(),
             "native window"
         );
-        match Renderer::new(&window, boot::cache_dir(), &boot::shader_dir()) {
-            Ok(renderer) => {
+        let launcher_cfg = guest::read_launcher_cfg(&boot::launcher_config());
+        match Renderer::new(
+            &window,
+            boot::cache_dir(),
+            &boot::shader_dir(),
+            launcher_cfg.driver_so.as_deref(),
+        ) {
+            Ok(mut renderer) => {
                 let extent = renderer.extent();
                 boot::log_line(&format!(
                     "[VULKAN] Renderer ready ({}x{})",
@@ -136,7 +142,9 @@ impl Host {
                     boot::cache_dir(),
                     &boot::runtime_log(),
                 );
-                tracing::info!(status = %session.current_status(), "guest session initialized");
+                let init_status = session.current_status();
+                renderer.set_guest_status(init_status.clone());
+                tracing::info!(status = %init_status, "guest session initialized");
                 self.guest = Some(session);
                 self.renderer = Some(renderer);
                 self.window = Some(window);
@@ -154,7 +162,10 @@ impl Host {
             let latest = guest.current_status();
             if latest != guest.status_tag {
                 tracing::info!(status = %latest, "guest status updated");
-                guest.status_tag = latest;
+                guest.status_tag = latest.clone();
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_guest_status(latest);
+                }
             }
         }
         if self.resized

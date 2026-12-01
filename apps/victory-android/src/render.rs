@@ -96,6 +96,8 @@ pub struct Renderer {
     features: Features,
     gamepad_state: GamepadState,
     hud_last_refresh: Instant,
+    guest_status: String,
+    driver_tag: String,
     /// Synthetic vertex texel buffer fed to the title's vertex stage when it
     /// fetches vertices from a `Buffer` SRV.
     texels: Option<vulkan::Texels>,
@@ -114,11 +116,35 @@ impl Renderer {
     /// on Adreno: the driver otherwise recompiles the same pipelines on every
     /// launch, which is seconds of stutter on a phone and exactly the cost
     /// `victory warm` avoids on the desktop.
-    pub fn new(window: &NativeWindow, cache_dir: &Path, title_dir: &Path) -> Result<Self> {
-        // A failure anywhere below abandons the instance rather than
-        // half-destroying it: `victory_main` treats a failed start as fatal
-        // and the process is on its way out, so there is nothing to keep.
-        let entry = ash::Entry::linked();
+    pub fn new(
+        window: &NativeWindow,
+        cache_dir: &Path,
+        title_dir: &Path,
+        custom_driver_so: Option<&Path>,
+    ) -> Result<Self> {
+        // Load custom Turnip/Freedreno Vulkan driver .so if selected in Settings,
+        // falling back cleanly to the system Adreno Vulkan loader.
+        let (entry, driver_tag) = if let Some(so_path) = custom_driver_so
+            && so_path.is_file()
+        {
+            match unsafe { ash::Entry::load_from(so_path) } {
+                Ok(loaded) => {
+                    crate::boot::log_line(&format!(
+                        "[VULKAN] Loaded custom driver: {}",
+                        so_path.display()
+                    ));
+                    (loaded, "TURNIP".to_owned())
+                }
+                Err(err) => {
+                    crate::boot::log_line(&format!(
+                        "[VULKAN WARN] Custom driver load failed ({err}); falling back to system Adreno"
+                    ));
+                    (ash::Entry::linked(), "ADRENO".to_owned())
+                }
+            }
+        } else {
+            (ash::Entry::linked(), "ADRENO".to_owned())
+        };
         let instance = create_instance(&entry)?;
         let surface = unsafe { create_surface(&entry, &instance, window)? };
         let surface_loader = khr::surface::Instance::new(&entry, &instance);
@@ -216,6 +242,8 @@ impl Renderer {
             height: built.extent.height,
             bindless: features.bindless,
             timeline: features.timeline_semaphore,
+            guest_status: "BOOTING".into(),
+            driver_tag: driver_tag.clone(),
         };
         let hud = match unsafe {
             HudOverlay::new(
@@ -289,6 +317,8 @@ impl Renderer {
             features,
             gamepad_state: GamepadState::default(),
             hud_last_refresh: now,
+            guest_status: "BOOTING".into(),
+            driver_tag,
             texels,
             uniform,
             uniform_memory,
@@ -328,9 +358,19 @@ impl Renderer {
             height: self.extent.height,
             bindless: self.features.bindless,
             timeline: self.features.timeline_semaphore,
+            guest_status: self.guest_status.clone(),
+            driver_tag: self.driver_tag.clone(),
         };
         hud.redraw(&self.gamepad_state, &stats);
         self.hud_last_refresh = now;
+    }
+
+    /// Updates the live guest execution status shown on the in-game HUD bar.
+    pub fn set_guest_status(&mut self, status: String) {
+        if self.guest_status != status {
+            self.guest_status = status;
+            self.refresh_hud(true);
+        }
     }
 
     /// Rebuilds the swap chain for a new window size. Android does not always
@@ -524,6 +564,8 @@ impl Renderer {
             height: built.extent.height,
             bindless: self.features.bindless,
             timeline: self.features.timeline_semaphore,
+            guest_status: self.guest_status.clone(),
+            driver_tag: self.driver_tag.clone(),
         };
         self.hud = unsafe {
             HudOverlay::new(

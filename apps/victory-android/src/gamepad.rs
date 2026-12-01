@@ -49,6 +49,8 @@ pub struct MachineStats {
     pub height: u32,
     pub bindless: bool,
     pub timeline: bool,
+    pub guest_status: String,
+    pub driver_tag: String,
 }
 
 impl Default for MachineStats {
@@ -60,6 +62,8 @@ impl Default for MachineStats {
             height: 0,
             bindless: false,
             timeline: false,
+            guest_status: "BOOTING".into(),
+            driver_tag: "ADRENO".into(),
         }
     }
 }
@@ -237,17 +241,19 @@ pub fn render_hud_rgba(state: &GamepadState, stats: &MachineStats, out: &mut [u8
     let w = HUD_W as i32;
     let h = HUD_H as i32;
 
-    // 1. Top Machine Overlay Bar
-    fill_rect(out, w, h, 8, 6, w - 16, 22, [10, 14, 22, 185]);
-    stroke_rect(out, w, h, 8, 6, w - 16, 22, [70, 145, 255, 200]);
+    // 1. Top Machine & Live Guest Overlay Bar (2 compact lines)
+    fill_rect(out, w, h, 8, 4, w - 16, 32, [10, 14, 22, 195]);
+    stroke_rect(out, w, h, 8, 4, w - 16, 32, [59, 130, 246, 200]);
 
     let bl = if stats.bindless { "ON" } else { "OFF" };
     let tl = if stats.timeline { "ON" } else { "OFF" };
-    let line = format!(
-        "VIXEMU  FPS:{:4.1}  {:4.1}MS  {}X{}  VK1.2 BL:{} TL:{}",
-        stats.fps, stats.frame_ms, stats.width, stats.height, bl, tl
+    let line1 = format!(
+        "VIXEMU  FPS:{:4.1}  {:4.1}MS  {}X{}  DRV:{}  BL:{} TL:{}",
+        stats.fps, stats.frame_ms, stats.width, stats.height, stats.driver_tag, bl, tl
     );
-    draw_text(out, w, h, 16, 13, &line, [225, 240, 255, 245]);
+    draw_text(out, w, h, 14, 9, &line1, [225, 240, 255, 245]);
+    let line2 = format!("GUEST: {}", stats.guest_status);
+    draw_text(out, w, h, 14, 22, &line2, [110, 231, 183, 245]);
 
     // 2. Shoulder pills (LT, LB, VIEW, MENU, RB, RT)
     draw_pill(out, w, h, 15, 42, 56, 20, "LT", state.left_trigger > 0.5);

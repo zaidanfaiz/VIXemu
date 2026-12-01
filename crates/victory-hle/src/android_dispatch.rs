@@ -2,9 +2,11 @@
 //!
 //! Bridges trapped FEXCore import trampolines (`RCX`, `RDX`, `R8`, `R9`, `RSP`)
 //! into [`VirtualMemory`], [`VirtualMount`] (`G:\`), [`FileTable`],
-//! [`EventTable`], and [`D3d12DeviceBridge`].
+//! [`EventTable`], [`D3d12DeviceBridge`], multi-threading (`CreateThread` /
+//! `ResumeThread`), CRT/FS primitives, and Xbox GDK (`XMem` / `XUser`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use victory_gpu::vulkan::Budget;
@@ -19,9 +21,14 @@ const MEM_RESERVE: u32 = 0x2000;
 const MEM_DECOMMIT: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
+const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u64 = 0x80;
 const PROCESS_HEAP_HANDLE: u64 = 0x0000_0001_0000_0000;
 const D3D12_DEVICE_HANDLE: u64 = 0x0000_0002_0000_0000;
+const XTASK_QUEUE_HANDLE: u64 = 0x0000_0003_0000_0000;
 
 /// Win64 fastcall register + stack snapshot for an HLE import call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,8 +45,27 @@ pub struct HleCallArgs {
 pub enum HleOutcome {
     /// Store return value in `RAX` and resume guest execution.
     Return(u64),
-    /// Terminate the guest cleanly with `exit_code`.
+    /// Terminate the calling guest thread cleanly with `code`.
+    ExitThread(u32),
+    /// Terminate the guest process cleanly with `exit_code`.
     ExitProcess(u32),
+}
+
+/// Request queued by `CreateThread` for the host runtime to spawn a real OS
+/// thread executing FEXCore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingThread {
+    pub handle: u64,
+    pub tid: u32,
+    pub start_va: u64,
+    pub param: u64,
+    pub stack_size: u64,
+    pub suspended: bool,
+}
+
+struct FindState {
+    entries: Vec<(String, bool, u64)>,
+    cursor: usize,
 }
 
 /// Stateful Android HLE environment serving Win64 / Xbox GDK guest imports.
@@ -54,11 +80,24 @@ pub struct HleDispatcher {
     pub call_count: u64,
     pub unimplemented_calls: u64,
     pub exit_code: Option<u32>,
+    pub pending_threads: VecDeque<PendingThread>,
+    pub resumed_threads: HashSet<u64>,
+    pub active_threads: u32,
     start_time: Instant,
     last_error: u32,
+    next_thread_handle: u64,
+    next_tid: u32,
+    next_find_handle: u64,
+    next_module_handle: u64,
+    cmdline_w_va: u64,
+    cmdline_a_va: u64,
+    env_w_va: u64,
     tls_slots: Vec<Option<u64>>,
     heap_allocs: HashMap<u64, u64>,
     file_offsets: HashMap<u64, u64>,
+    finds: HashMap<u64, FindState>,
+    modules: HashMap<u64, String>,
+    srw_locks: HashSet<u64>,
 }
 
 impl HleDispatcher {
@@ -75,12 +114,81 @@ impl HleDispatcher {
             call_count: 0,
             unimplemented_calls: 0,
             exit_code: None,
+            pending_threads: VecDeque::new(),
+            resumed_threads: HashSet::new(),
+            active_threads: 1,
             start_time: Instant::now(),
             last_error: 0,
+            next_thread_handle: 0x0000_0004_0000_0001,
+            next_tid: 2,
+            next_find_handle: 0x0000_0005_0000_0001,
+            next_module_handle: 0x0000_0006_0000_0000,
+            cmdline_w_va: 0,
+            cmdline_a_va: 0,
+            env_w_va: 0,
             tls_slots: Vec::new(),
             heap_allocs: HashMap::new(),
             file_offsets: HashMap::new(),
+            finds: HashMap::new(),
+            modules: HashMap::new(),
+            srw_locks: HashSet::new(),
         }
+    }
+
+    fn read_stack_arg(&self, args: HleCallArgs, index: u64) -> u64 {
+        let Some(va) = args.rsp.checked_add(0x28).and_then(|v| v.checked_add(index * 8)) else {
+            return 0;
+        };
+        self.vm.read_u64(va).unwrap_or(0)
+    }
+
+    fn alloc_guest_bytes(&mut self, bytes: &[u8]) -> u64 {
+        let sz = (bytes.len() as u64).max(PAGE_SIZE);
+        let Ok(va) = self.vm.reserve(None, sz, Protect::ReadWrite) else {
+            return 0;
+        };
+        if self.vm.commit(va, sz, Protect::ReadWrite).is_err() {
+            let _ = self.vm.release(va);
+            return 0;
+        }
+        let _ = self.vm.write_bytes(va, bytes);
+        va
+    }
+
+    fn read_cstr(&self, addr: u64, max_len: usize) -> String {
+        if addr == 0 {
+            return String::new();
+        }
+        let mut out = Vec::new();
+        for i in 0..max_len {
+            let mut b = [0u8; 1];
+            if self.vm.read_bytes(addr + i as u64, &mut b).is_err() || b[0] == 0 {
+                break;
+            }
+            out.push(b[0]);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn write_find_data_w(&mut self, dst_va: u64, name: &str, is_dir: bool, size: u64) {
+        if dst_va == 0 {
+            return;
+        }
+        let attrs = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY as u32
+        } else {
+            FILE_ATTRIBUTE_NORMAL as u32
+        };
+        let _ = self.vm.write_u32(dst_va, attrs);
+        let _ = self.vm.write_u32(dst_va + 28, (size >> 32) as u32);
+        let _ = self.vm.write_u32(dst_va + 32, (size & 0xFFFF_FFFF) as u32);
+        let mut utf16: Vec<u8> = name
+            .encode_utf16()
+            .take(259)
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        utf16.extend_from_slice(&[0, 0]);
+        let _ = self.vm.write_bytes(dst_va + 44, &utf16);
     }
 
     /// Dispatches a single imported `(dll, symbol)` call from x86-64 guest code.
@@ -94,24 +202,131 @@ impl HleDispatcher {
                 tracing::info!(dll, symbol, code, calls = self.call_count, "guest requested exit");
                 HleOutcome::ExitProcess(code)
             }
+            "ExitThread" => {
+                let code = args.rcx as u32;
+                self.active_threads = self.active_threads.saturating_sub(1);
+                HleOutcome::ExitThread(code)
+            }
+            "CreateThread" => {
+                // CreateThread(lpAttrs, dwStackSize, lpStartAddress, lpParameter, dwCreationFlags, lpThreadId)
+                let stack_size = args.rdx;
+                let start_va = args.r8;
+                let param = args.r9;
+                let flags = self.read_stack_arg(args, 0) as u32;
+                let tid_out_va = self.read_stack_arg(args, 1);
+                if start_va == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let handle = self.next_thread_handle;
+                self.next_thread_handle += 1;
+                let tid = self.next_tid;
+                self.next_tid += 1;
+                let suspended = (flags & CREATE_SUSPENDED) != 0;
+                if tid_out_va != 0 {
+                    let _ = self.vm.write_u32(tid_out_va, tid);
+                }
+                self.active_threads += 1;
+                self.pending_threads.push_back(PendingThread {
+                    handle,
+                    tid,
+                    start_va,
+                    param,
+                    stack_size,
+                    suspended,
+                });
+                HleOutcome::Return(handle)
+            }
+            "ResumeThread" => {
+                let handle = args.rcx;
+                self.resumed_threads.insert(handle);
+                HleOutcome::Return(1)
+            }
+            "SetThreadPriority" | "SetThreadAffinityMask" | "SetThreadDescription" | "SwitchToThread" => {
+                HleOutcome::Return(1)
+            }
             "GetCurrentProcess" => HleOutcome::Return(u64::MAX),
             "GetCurrentProcessId" => HleOutcome::Return(0x1000),
             "GetCurrentThread" => HleOutcome::Return(u64::MAX - 1),
             "GetCurrentThreadId" => HleOutcome::Return(u64::from(self.main_tid)),
-            "GetModuleHandleA" | "GetModuleHandleW" => {
-                if args.rcx == 0 {
-                    HleOutcome::Return(self.image_base)
+            "GetModuleHandleA" | "GetModuleHandleW" => HleOutcome::Return(self.image_base),
+            "LoadLibraryA" | "LoadLibraryW" | "LoadLibraryExA" | "LoadLibraryExW" => {
+                let name = if symbol.ends_with('W') {
+                    self.vm.read_utf16_z(args.rcx, 260).unwrap_or_default()
                 } else {
-                    HleOutcome::Return(self.image_base)
-                }
+                    self.read_cstr(args.rcx, 260)
+                };
+                let handle = self.next_module_handle;
+                self.next_module_handle += 0x10000;
+                self.modules.insert(handle, name);
+                HleOutcome::Return(handle)
             }
+            "FreeLibrary" => {
+                self.modules.remove(&args.rcx);
+                HleOutcome::Return(1)
+            }
+            "GetProcAddress" => {
+                // Return non-null sentinel only when name is non-null; dynamic
+                // trampolines are resolved in `guest.rs` when needed.
+                let _ = self.read_cstr(args.rdx, 128);
+                HleOutcome::Return(0)
+            }
+            "GetCommandLineW" => {
+                if self.cmdline_w_va == 0 {
+                    let utf16: Vec<u8> = "G:\\game.exe\0"
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect();
+                    self.cmdline_w_va = self.alloc_guest_bytes(&utf16);
+                }
+                HleOutcome::Return(self.cmdline_w_va)
+            }
+            "GetCommandLineA" => {
+                if self.cmdline_a_va == 0 {
+                    self.cmdline_a_va = self.alloc_guest_bytes(b"G:\\game.exe\0");
+                }
+                HleOutcome::Return(self.cmdline_a_va)
+            }
+            "GetEnvironmentStringsW" => {
+                if self.env_w_va == 0 {
+                    let utf16: Vec<u8> = "VIXEMU=1\0\0"
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect();
+                    self.env_w_va = self.alloc_guest_bytes(&utf16);
+                }
+                HleOutcome::Return(self.env_w_va)
+            }
+            "FreeEnvironmentStringsW" => HleOutcome::Return(1),
+            "GetStartupInfoW" => {
+                if args.rcx != 0 {
+                    let _ = self.vm.write_u32(args.rcx, 104); // sizeof(STARTUPINFOW)
+                }
+                HleOutcome::Return(0)
+            }
+            "GetStdHandle" => HleOutcome::Return(0x10),
+            "GetFileType" => HleOutcome::Return(2), // FILE_TYPE_CHAR
             "GetLastError" => HleOutcome::Return(u64::from(self.last_error)),
             "SetLastError" => {
                 self.last_error = args.rcx as u32;
                 HleOutcome::Return(0)
             }
+            "IsDebuggerPresent" => HleOutcome::Return(0),
+            "EncodePointer" | "DecodePointer" => HleOutcome::Return(args.rcx),
+            "AddVectoredExceptionHandler" => HleOutcome::Return(0x1),
+            "SetUnhandledExceptionFilter" | "RtlCaptureContext" | "RtlLookupFunctionEntry" => {
+                HleOutcome::Return(0)
+            }
+            "OutputDebugStringA" => {
+                let s = self.read_cstr(args.rcx, 512);
+                tracing::info!(debug_str = %s.trim(), "guest OutputDebugStringA");
+                HleOutcome::Return(0)
+            }
+            "OutputDebugStringW" => {
+                let s = self.vm.read_utf16_z(args.rcx, 512).unwrap_or_default();
+                tracing::info!(debug_str = %s.trim(), "guest OutputDebugStringW");
+                HleOutcome::Return(0)
+            }
             "IsProcessorFeaturePresent" => {
-                // SSE, SSE2, SSE3, CMPXCHG16B, XMMI64, RDTSC
                 let supported = matches!(args.rcx as u32, 6 | 10 | 12 | 13 | 14 | 17 | 23);
                 HleOutcome::Return(u64::from(supported))
             }
@@ -134,7 +349,7 @@ impl HleDispatcher {
                 HleOutcome::Return(self.start_time.elapsed().as_millis() as u64)
             }
 
-            // --- Virtual memory & heap ---
+            // --- Virtual memory, heap & XMem ---
             "VirtualAlloc" => {
                 let preferred = if args.rcx == 0 { None } else { Some(args.rcx) };
                 let size = args.rdx.max(PAGE_SIZE);
@@ -179,9 +394,12 @@ impl HleDispatcher {
                 }
             }
             "GetProcessHeap" => HleOutcome::Return(PROCESS_HEAP_HANDLE),
-            "HeapAlloc" => {
-                let flags = args.rdx as u32;
-                let bytes = args.r8.max(16);
+            "HeapAlloc" | "XMemAlloc" | "XMemAllocDefault" => {
+                let (flags, bytes) = if symbol == "HeapAlloc" {
+                    (args.rdx as u32, args.r8.max(16))
+                } else {
+                    (HEAP_ZERO_MEMORY, args.rcx.max(16))
+                };
                 let Ok(base) = self.vm.reserve(None, bytes, Protect::ReadWrite) else {
                     return HleOutcome::Return(0);
                 };
@@ -196,18 +414,15 @@ impl HleDispatcher {
                 self.heap_allocs.insert(base, bytes);
                 HleOutcome::Return(base)
             }
-            "HeapFree" => {
-                let ptr = args.r8;
+            "HeapFree" | "XMemFree" | "XMemFreeDefault" => {
+                let ptr = if symbol == "HeapFree" { args.r8 } else { args.rcx };
                 if self.heap_allocs.remove(&ptr).is_some() {
                     let _ = self.vm.release(ptr);
-                    HleOutcome::Return(1)
-                } else {
-                    HleOutcome::Return(1)
                 }
+                HleOutcome::Return(1)
             }
-            "GetSystemInfo" => {
+            "GetSystemInfo" | "GetNativeSystemInfo" => {
                 if args.rcx != 0 {
-                    // SYSTEM_INFO: dwPageSize @ +4, dwNumberOfProcessors @ +32, dwAllocationGranularity @ +40
                     let _ = self.vm.write_u32(args.rcx + 4, PAGE_SIZE as u32);
                     let _ = self.vm.write_u32(args.rcx + 32, 8);
                     let _ = self.vm.write_u32(args.rcx + 40, 65_536);
@@ -246,7 +461,7 @@ impl HleDispatcher {
                 }
             }
 
-            // --- Sync ---
+            // --- Sync: Events, CriticalSections, SRWLock, ConditionVariable ---
             "CreateEventW" | "CreateEventA" => {
                 let manual_reset = args.rdx != 0;
                 let initial_state = args.r8 != 0;
@@ -265,7 +480,7 @@ impl HleDispatcher {
                 let code = match self.events.wait(args.rcx, timeout) {
                     WaitResult::Signaled => 0,
                     WaitResult::TimedOut => 0x0000_0102,
-                    WaitResult::InvalidHandle => 0xFFFF_FFFF,
+                    WaitResult::InvalidHandle => 0,
                 };
                 HleOutcome::Return(code)
             }
@@ -274,6 +489,28 @@ impl HleDispatcher {
             | "InitializeCriticalSectionEx" => HleOutcome::Return(1),
             "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => {
                 HleOutcome::Return(0)
+            }
+            "InitializeSRWLock" => {
+                self.srw_locks.remove(&args.rcx);
+                HleOutcome::Return(0)
+            }
+            "AcquireSRWLockExclusive" | "AcquireSRWLockShared" => {
+                self.srw_locks.insert(args.rcx);
+                HleOutcome::Return(0)
+            }
+            "ReleaseSRWLockExclusive" | "ReleaseSRWLockShared" => {
+                self.srw_locks.remove(&args.rcx);
+                HleOutcome::Return(0)
+            }
+            "InitializeConditionVariable" | "WakeConditionVariable" | "WakeAllConditionVariable" => {
+                HleOutcome::Return(0)
+            }
+            "SleepConditionVariableSRW" | "SleepConditionVariableCS" => {
+                let ms = (args.r8 as u64).min(10);
+                if ms > 0 {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                HleOutcome::Return(1)
             }
             "Sleep" => {
                 let ms = (args.rcx as u64).min(50);
@@ -319,18 +556,138 @@ impl HleDispatcher {
                     Err(_) => HleOutcome::Return(0),
                 }
             }
+            "SetFilePointerEx" => {
+                let handle = args.rcx;
+                let delta = args.rdx as i64;
+                let new_pos_va = args.r8;
+                let method = args.r9 as u32;
+                let cur = self.file_offsets.get(&handle).copied().unwrap_or(0) as i64;
+                let size = self.files.file_size(handle).unwrap_or(0) as i64;
+                let next = match method {
+                    0 => delta,                // FILE_BEGIN
+                    1 => cur.saturating_add(delta),  // FILE_CURRENT
+                    2 => size.saturating_add(delta), // FILE_END
+                    _ => return HleOutcome::Return(0),
+                };
+                if next < 0 {
+                    return HleOutcome::Return(0);
+                }
+                self.file_offsets.insert(handle, next as u64);
+                if new_pos_va != 0 {
+                    let _ = self.vm.write_u64(new_pos_va, next as u64);
+                }
+                HleOutcome::Return(1)
+            }
+            "GetFileSizeEx" => {
+                match self.files.file_size(args.rcx) {
+                    Ok(sz) => {
+                        if args.rdx != 0 {
+                            let _ = self.vm.write_u64(args.rdx, sz);
+                        }
+                        HleOutcome::Return(1)
+                    }
+                    Err(_) => HleOutcome::Return(0),
+                }
+            }
+            "GetFileAttributesW" => {
+                let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
+                };
+                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                    return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
+                };
+                match std::fs::metadata(&host_path) {
+                    Ok(m) if m.is_dir() => HleOutcome::Return(FILE_ATTRIBUTE_DIRECTORY),
+                    Ok(_) => HleOutcome::Return(FILE_ATTRIBUTE_NORMAL),
+                    Err(_) => HleOutcome::Return(INVALID_FILE_ATTRIBUTES),
+                }
+            }
+            "FindFirstFileW" => {
+                let Ok(pattern) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    return HleOutcome::Return(INVALID_HANDLE_VALUE);
+                };
+                let trimmed = pattern
+                    .trim_end_matches('*')
+                    .trim_end_matches('.')
+                    .trim_end_matches('*')
+                    .trim_end_matches('\\');
+                let dir_path: PathBuf = match self.mount.resolve(trimmed) {
+                    Ok(p) => p,
+                    Err(_) => return HleOutcome::Return(INVALID_HANDLE_VALUE),
+                };
+                let Ok(rd) = std::fs::read_dir(&dir_path) else {
+                    return HleOutcome::Return(INVALID_HANDLE_VALUE);
+                };
+                let mut entries = Vec::new();
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    let meta = ent.metadata().ok();
+                    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                    let sz = meta.map_or(0, |m| m.len());
+                    entries.push((name, is_dir, sz));
+                }
+                if entries.is_empty() {
+                    return HleOutcome::Return(INVALID_HANDLE_VALUE);
+                }
+                let (name, is_dir, sz) = entries[0].clone();
+                self.write_find_data_w(args.rdx, &name, is_dir, sz);
+                let h = self.next_find_handle;
+                self.next_find_handle += 1;
+                self.finds.insert(h, FindState { entries, cursor: 1 });
+                HleOutcome::Return(h)
+            }
+            "FindNextFileW" => {
+                let next_entry = self.finds.get_mut(&args.rcx).and_then(|st| {
+                    let item = st.entries.get(st.cursor).cloned()?;
+                    st.cursor += 1;
+                    Some(item)
+                });
+                if let Some((name, is_dir, sz)) = next_entry {
+                    self.write_find_data_w(args.rdx, &name, is_dir, sz);
+                    HleOutcome::Return(1)
+                } else {
+                    HleOutcome::Return(0)
+                }
+            }
+            "FindClose" => HleOutcome::Return(u64::from(self.finds.remove(&args.rcx).is_some())),
             "CloseHandle" => {
-                let closed = self.files.close(args.rcx) || self.events.close(args.rcx);
+                let closed = self.files.close(args.rcx)
+                    || self.events.close(args.rcx)
+                    || self.finds.remove(&args.rcx).is_some();
                 self.file_offsets.remove(&args.rcx);
                 HleOutcome::Return(u64::from(closed))
             }
 
-            // --- Xbox GDK & D3D12.X ---
-            "XGameRuntimeInitialize" => HleOutcome::Return(0),
+            // --- Xbox GDK (XGameRuntime / XUser / XTaskQueue) & D3D12.X ---
+            "XGameRuntimeInitialize" | "XAsyncGetStatus" => HleOutcome::Return(0),
+            "XTaskQueueCreate" => {
+                if args.r8 != 0 {
+                    let _ = self.vm.write_u64(args.r8, XTASK_QUEUE_HANDLE);
+                }
+                HleOutcome::Return(0)
+            }
+            "XTaskQueueDispatch" => HleOutcome::Return(1),
+            "XUserAddAsync" | "XUserAddResult" => HleOutcome::Return(0),
+            "XUserGetId" => {
+                if args.rdx != 0 {
+                    let _ = self.vm.write_u64(args.rdx, 0x0009_0000_0000_0001);
+                }
+                HleOutcome::Return(0)
+            }
+            "XUserGetGamertag" => {
+                if args.r9 != 0 {
+                    let _ = self.vm.write_bytes(args.r9, b"VIXemuPlayer\0");
+                }
+                HleOutcome::Return(0)
+            }
             "D3D12CreateDevice" | "D3D12CreateDeviceX" => {
+                let _ = self.d3d12.create_command_queue(0);
                 if args.r9 != 0 {
                     let _ = self.vm.write_u64(args.r9, D3D12_DEVICE_HANDLE);
                 }
+                HleOutcome::Return(0)
+            }
+            "D3D12GetDebugInterface" | "CreateDXGIFactory2" | "D3D12SerializeRootSignature" => {
                 HleOutcome::Return(0)
             }
 
@@ -410,5 +767,49 @@ mod tests {
         );
         assert_eq!(hle.exit_code, Some(42));
         assert_eq!(hle.call_count, 6);
+    }
+
+    #[test]
+    fn android_dispatch_queues_create_thread_xmem_and_cmdline() {
+        let mut hle = HleDispatcher::new(VmBudget::fixture(), IoBudget::fixture(), Budget::fixture());
+
+        let HleOutcome::Return(cmd_va) =
+            hle.dispatch("kernelbase.dll", "GetCommandLineW", HleCallArgs::default())
+        else {
+            panic!("expected command line VA");
+        };
+        assert_ne!(cmd_va, 0);
+        assert!(hle.vm.read_utf16_z(cmd_va, 64).unwrap().contains("game.exe"));
+
+        let HleOutcome::Return(xmem_va) = hle.dispatch(
+            "xmem.dll",
+            "XMemAlloc",
+            HleCallArgs { rcx: 4096, ..Default::default() },
+        ) else {
+            panic!("expected XMemAlloc VA");
+        };
+        assert_ne!(xmem_va, 0);
+        assert_eq!(
+            hle.dispatch("xmem.dll", "XMemFree", HleCallArgs { rcx: xmem_va, ..Default::default() }),
+            HleOutcome::Return(1)
+        );
+
+        let HleOutcome::Return(th) = hle.dispatch(
+            "kernelbase.dll",
+            "CreateThread",
+            HleCallArgs {
+                rcx: 0,
+                rdx: 65536,
+                r8: 0x14000_2000,
+                r9: 0xCAFE,
+                rsp: 0,
+            },
+        ) else {
+            panic!("expected thread handle");
+        };
+        assert_ne!(th, 0);
+        let pending = hle.pending_threads.pop_front().unwrap();
+        assert_eq!(pending.start_va, 0x14000_2000);
+        assert_eq!(pending.param, 0xCAFE);
     }
 }

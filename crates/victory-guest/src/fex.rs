@@ -100,7 +100,7 @@ pub enum HleStep {
 }
 
 /// Trait implemented by the native FEXCore C++ FFI bridge (and test doubles).
-pub trait JitBackend: Send {
+pub trait JitBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn run_until_exit(&mut self, ctx: &mut CpuContext) -> Result<ExitReason>;
     fn run_with_hle(
@@ -108,8 +108,16 @@ pub trait JitBackend: Send {
         ctx: &mut CpuContext,
         on_hle: &mut dyn FnMut(u32, &mut CpuContext) -> HleStep,
     ) -> Result<ExitReason> {
-        let _ = on_hle;
-        self.run_until_exit(ctx)
+        self.run_thread_with_hle(ctx, on_hle)
+    }
+    /// Executes one guest thread concurrently on the calling OS thread.
+    fn run_thread_with_hle(
+        &self,
+        ctx: &mut CpuContext,
+        on_hle: &mut dyn FnMut(u32, &mut CpuContext) -> HleStep,
+    ) -> Result<ExitReason> {
+        let _ = (ctx, on_hle);
+        Ok(ExitReason::NotAttached)
     }
 }
 
@@ -200,9 +208,11 @@ mod native {
         handle: NonNull<VixemuFexHandle>,
     }
 
-    // SAFETY: `VixemuFexHandle` owns its `FEXCore::Context` exclusively and is
-    // only driven through `&mut self`.
+    // SAFETY: `FEXCore::Context` supports concurrent `CreateThread` /
+    // `ExecuteThread` / `DestroyThread` across OS threads, and `fex_shim.cpp`
+    // stores all per-execution jump buffers and callbacks in `thread_local`.
     unsafe impl Send for NativeFexBackend {}
+    unsafe impl Sync for NativeFexBackend {}
 
     impl NativeFexBackend {
         pub fn new(config: FexConfig) -> Result<Self> {
@@ -252,8 +262,8 @@ mod native {
             Ok(decode_exit(code, ctx))
         }
 
-        fn run_with_hle(
-            &mut self,
+        fn run_thread_with_hle(
+            &self,
             ctx: &mut CpuContext,
             on_hle: &mut dyn FnMut(u32, &mut CpuContext) -> HleStep,
         ) -> Result<ExitReason> {
