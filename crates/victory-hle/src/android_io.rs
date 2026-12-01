@@ -186,7 +186,27 @@ impl VirtualMount {
         let mut out = root.clone();
         for comp in Path::new(&normalized).components() {
             match comp {
-                Component::Normal(seg) => out.push(seg),
+                Component::Normal(seg) => {
+                    let candidate = out.join(seg);
+                    if candidate.exists() {
+                        out = candidate;
+                    } else if let Some(seg_str) = seg.to_str()
+                        && let Ok(rd) = std::fs::read_dir(&out)
+                    {
+                        let mut matched = None;
+                        for ent in rd.flatten() {
+                            if let Some(name) = ent.file_name().to_str()
+                                && name.eq_ignore_ascii_case(seg_str)
+                            {
+                                matched = Some(ent.path());
+                                break;
+                            }
+                        }
+                        out = matched.unwrap_or(candidate);
+                    } else {
+                        out = candidate;
+                    }
+                }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(Error::new(

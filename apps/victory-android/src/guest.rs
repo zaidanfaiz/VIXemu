@@ -287,7 +287,7 @@ fn dispatch_hle_and_spawn_threads(
         if (entry.symbol == "#1" && entry.dll.eq_ignore_ascii_case("GameInput.dll"))
             || entry.symbol == "GameInputCreate"
         {
-            POST_GI_TRACE.store(150, Ordering::Relaxed);
+            POST_GI_TRACE.store(250, Ordering::Relaxed);
         }
         let traced = POST_GI_TRACE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
@@ -332,7 +332,7 @@ fn dispatch_hle_and_spawn_threads(
                 let s1 = hle.read_cstr_pub(args.rcx, 64);
                 let s2 = hle.read_cstr_pub(args.rdx, 64);
                 format!(" s1={s1:?} s2={s2:?} n={}", args.r8)
-            } else if matches!(entry.symbol.as_str(), "CreateFileW" | "CreateFile2") {
+            } else if matches!(entry.symbol.as_str(), "CreateFileW" | "CreateFile2" | "GetFileAttributesW" | "GetFileAttributesExW" | "FindFirstFileW" | "FindFirstFileExW") {
                 let p = hle.vm.read_utf16_z(args.rcx, 256).unwrap_or_default();
                 format!(" path={p:?}")
             } else if entry.symbol == "CreateFileA" {

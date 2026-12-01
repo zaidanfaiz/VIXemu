@@ -1602,7 +1602,20 @@ impl HleDispatcher {
             }
 
             // --- File I/O (zero-copy pread on G:\) ---
-            "CreateFileW" => {
+            "CreateFileA" => {
+                let path_str = self.read_cstr(args.rcx, 512);
+                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                    return HleOutcome::Return(INVALID_HANDLE_VALUE);
+                };
+                match self.files.open(&host_path) {
+                    Ok(handle) => {
+                        self.file_offsets.insert(handle, 0);
+                        HleOutcome::Return(handle)
+                    }
+                    Err(_) => HleOutcome::Return(INVALID_HANDLE_VALUE),
+                }
+            }
+            "CreateFileW" | "CreateFile2" => {
                 let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
@@ -1670,10 +1683,11 @@ impl HleDispatcher {
                     Err(_) => HleOutcome::Return(0),
                 }
             }
-            "GetFileAttributesW" => {
-                let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
-                    return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
-                };
+            "GetFileAttributesA" => {
+                let path_str = self.read_cstr(args.rcx, 512);
+                if path_str.contains('\u{FFFD}') {
+                    return HleOutcome::Return(FILE_ATTRIBUTE_NORMAL);
+                }
                 let Ok(host_path) = self.mount.resolve(&path_str) else {
                     return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
                 };
@@ -1683,7 +1697,46 @@ impl HleDispatcher {
                     Err(_) => HleOutcome::Return(INVALID_FILE_ATTRIBUTES),
                 }
             }
-            "FindFirstFileW" => {
+            "GetFileAttributesW" => {
+                let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
+                };
+                if path_str.contains('\u{FFFD}') {
+                    return HleOutcome::Return(FILE_ATTRIBUTE_NORMAL);
+                }
+                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                    return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
+                };
+                match std::fs::metadata(&host_path) {
+                    Ok(m) if m.is_dir() => HleOutcome::Return(FILE_ATTRIBUTE_DIRECTORY),
+                    Ok(_) => HleOutcome::Return(FILE_ATTRIBUTE_NORMAL),
+                    Err(_) => HleOutcome::Return(INVALID_FILE_ATTRIBUTES),
+                }
+            }
+            "GetFileAttributesExW" => {
+                let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    return HleOutcome::Return(0);
+                };
+                let Ok(host_path) = self.mount.resolve(&path_str) else {
+                    return HleOutcome::Return(0);
+                };
+                let Ok(meta) = std::fs::metadata(&host_path) else {
+                    return HleOutcome::Return(0);
+                };
+                if args.r8 != 0 {
+                    let attrs = if meta.is_dir() {
+                        FILE_ATTRIBUTE_DIRECTORY as u32
+                    } else {
+                        FILE_ATTRIBUTE_NORMAL as u32
+                    };
+                    let sz = meta.len();
+                    let _ = self.vm.write_u32(args.r8, attrs);
+                    let _ = self.vm.write_u32(args.r8 + 28, (sz >> 32) as u32);
+                    let _ = self.vm.write_u32(args.r8 + 32, (sz & 0xFFFF_FFFF) as u32);
+                }
+                HleOutcome::Return(1)
+            }
+            "FindFirstFileW" | "FindFirstFileExW" => {
                 let Ok(pattern) = self.vm.read_utf16_z(args.rcx, 512) else {
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
@@ -1711,7 +1764,8 @@ impl HleDispatcher {
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 }
                 let (name, is_dir, sz) = entries[0].clone();
-                self.write_find_data_w(args.rdx, &name, is_dir, sz);
+                let data_va = if symbol == "FindFirstFileExW" { args.r8 } else { args.rdx };
+                self.write_find_data_w(data_va, &name, is_dir, sz);
                 let h = self.next_find_handle;
                 self.next_find_handle += 1;
                 self.finds.insert(h, FindState { entries, cursor: 1 });
