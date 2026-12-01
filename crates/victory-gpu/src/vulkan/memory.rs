@@ -156,6 +156,9 @@ pub struct GpuBuffer {
     mapped: Option<*mut u8>,
 }
 
+// SAFETY: GpuBuffer owns its mapped Vulkan memory exclusively under external Mutex sync.
+unsafe impl Send for GpuBuffer {}
+
 impl GpuBuffer {
     /// Allocates a Vulkan buffer subject to `budget`.
     ///
