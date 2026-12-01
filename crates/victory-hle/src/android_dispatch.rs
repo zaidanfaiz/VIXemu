@@ -93,6 +93,7 @@ pub struct HleDispatcher {
     cmdline_a_va: u64,
     env_w_va: u64,
     crt_globals_va: u64,
+    xgr_com_va: u64,
     tls_slots: Vec<Option<u64>>,
     heap_allocs: HashMap<u64, u64>,
     file_offsets: HashMap<u64, u64>,
@@ -128,6 +129,7 @@ impl HleDispatcher {
             cmdline_a_va: 0,
             env_w_va: 0,
             crt_globals_va: 0,
+            xgr_com_va: 0,
             tls_slots: Vec::new(),
             heap_allocs: HashMap::new(),
             file_offsets: HashMap::new(),
@@ -247,6 +249,42 @@ impl HleDispatcher {
         let _ = self.vm.write_u64(page + 0x078, 0);
         let _ = self.vm.write_u64(page + 0x030, page + 0x078);
         self.crt_globals_va = page;
+        page
+    }
+
+    fn ensure_xgr_com_object(&mut self) -> u64 {
+        if self.xgr_com_va != 0 {
+            return self.xgr_com_va;
+        }
+        let Ok(page) = self.vm.reserve(None, 4096, Protect::ExecuteReadWrite) else {
+            return 0;
+        };
+        if self.vm.commit(page, 4096, Protect::ExecuteReadWrite).is_err() {
+            return 0;
+        }
+        // Layout inside 4 KiB RWX COM stub page:
+        // +0x000: COM object (*vtable = page + 0x010)
+        // +0x010..+0x210: 64-entry vtable
+        // +0x300: QueryInterface(this=rcx, riid=rdx, ppv=r8):
+        //         test r8, r8; jz +3; mov [r8], rcx; xor eax, eax; ret
+        // +0x310: AddRef / Release: mov eax, 1; ret
+        // +0x320: generic S_OK method: xor eax, eax; ret
+        let qi_code: [u8; 11] = [0x4D, 0x85, 0xC0, 0x74, 0x03, 0x49, 0x89, 0x08, 0x31, 0xC0, 0xC3];
+        let ref_code: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+        let ok_code: [u8; 3] = [0x31, 0xC0, 0xC3];
+        let _ = self.vm.write_bytes(page + 0x300, &qi_code);
+        let _ = self.vm.write_bytes(page + 0x310, &ref_code);
+        let _ = self.vm.write_bytes(page + 0x320, &ok_code);
+
+        let vtable = page + 0x010;
+        let _ = self.vm.write_u64(page, vtable);
+        let _ = self.vm.write_u64(vtable, page + 0x300); // QueryInterface
+        let _ = self.vm.write_u64(vtable + 8, page + 0x310); // AddRef
+        let _ = self.vm.write_u64(vtable + 16, page + 0x310); // Release
+        for slot in 3..64u64 {
+            let _ = self.vm.write_u64(vtable + slot * 8, page + 0x320);
+        }
+        self.xgr_com_va = page;
         page
     }
 
@@ -495,6 +533,107 @@ impl HleDispatcher {
             "wcslen" => {
                 let s = self.vm.read_utf16_z(args.rcx, 65536).unwrap_or_default();
                 HleOutcome::Return(s.encode_utf16().count() as u64)
+            }
+            "strcmp" => {
+                let a = self.read_cstr(args.rcx, 4096);
+                let b = self.read_cstr(args.rdx, 4096);
+                let ord = match a.as_bytes().cmp(b.as_bytes()) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                HleOutcome::Return(ord)
+            }
+            "strncmp" => {
+                let n = (args.r8 as usize).min(4096);
+                let a = self.read_cstr(args.rcx, n);
+                let b = self.read_cstr(args.rdx, n);
+                let ord = match a.as_bytes().cmp(b.as_bytes()) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                HleOutcome::Return(ord)
+            }
+            "_stricmp" => {
+                let a = self.read_cstr(args.rcx, 4096).to_ascii_lowercase();
+                let b = self.read_cstr(args.rdx, 4096).to_ascii_lowercase();
+                let ord = match a.as_bytes().cmp(b.as_bytes()) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                HleOutcome::Return(ord)
+            }
+            "_strnicmp" => {
+                let n = (args.r8 as usize).min(4096);
+                let a = self.read_cstr(args.rcx, n).to_ascii_lowercase();
+                let b = self.read_cstr(args.rdx, n).to_ascii_lowercase();
+                let ord = match a.as_bytes().cmp(b.as_bytes()) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                HleOutcome::Return(ord)
+            }
+            "_time64" => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(1_796_126_906);
+                if args.rcx != 0 {
+                    let _ = self.vm.write_u64(args.rcx, ts);
+                }
+                HleOutcome::Return(ts)
+            }
+            "_time32" => {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as u32)
+                    .unwrap_or(1_796_126_906);
+                if args.rcx != 0 {
+                    let _ = self.vm.write_u32(args.rcx, ts);
+                }
+                HleOutcome::Return(u64::from(ts))
+            }
+            "?_Random_device@std@@YAIXZ" => {
+                let r = (self.call_count.wrapping_mul(2_654_435_761) ^ 0x5A17_9E37) & 0xFFFF_FFFF;
+                HleOutcome::Return(r.max(1))
+            }
+            "_register_thread_local_exe_atexit_callback" => HleOutcome::Return(0),
+            "_get_narrow_winmain_command_line" => {
+                HleOutcome::Return(self.ensure_crt_globals() + 0x070)
+            }
+            "_get_wide_winmain_command_line" => {
+                HleOutcome::Return(self.ensure_crt_globals() + 0x078)
+            }
+            "GetModuleFileNameW" => {
+                let path_str = "G:\\game_scarlett_master.exe";
+                let cap = args.r8 as usize;
+                if args.rdx != 0 && cap > 0 {
+                    let units: Vec<u16> = path_str.encode_utf16().take(cap.saturating_sub(1)).collect();
+                    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+                    for u in &units {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&0u16.to_le_bytes());
+                    let _ = self.vm.write_bytes(args.rdx, &bytes);
+                    return HleOutcome::Return(units.len() as u64);
+                }
+                HleOutcome::Return(0)
+            }
+            "GetModuleFileNameA" => {
+                let path_bytes = b"G:\\game_scarlett_master.exe";
+                let cap = args.r8 as usize;
+                if args.rdx != 0 && cap > 0 {
+                    let n = path_bytes.len().min(cap.saturating_sub(1));
+                    let mut out = Vec::with_capacity(n + 1);
+                    out.extend_from_slice(&path_bytes[..n]);
+                    out.push(0);
+                    let _ = self.vm.write_bytes(args.rdx, &out);
+                    return HleOutcome::Return(n as u64);
+                }
+                HleOutcome::Return(0)
             }
             "RegOpenKeyA"
             | "RegOpenKeyW"
@@ -1046,7 +1185,20 @@ impl HleDispatcher {
             }
 
             // --- Xbox GDK (XGameRuntime / XUser / XTaskQueue) & D3D12.X ---
-            "XGameRuntimeInitialize" | "XAsyncGetStatus" => HleOutcome::Return(0),
+            "XGameRuntimeInitialize"
+            | "XAsyncGetStatus"
+            | "InitializeApiImpl"
+            | "InitializeApiImplEx"
+            | "InitializeApiImplEx2"
+            | "UninitializeApiImpl"
+            | "XErrorReport" => HleOutcome::Return(0),
+            "QueryApiImpl" => {
+                let obj = self.ensure_xgr_com_object();
+                if args.r8 != 0 {
+                    let _ = self.vm.write_u64(args.r8, obj);
+                }
+                HleOutcome::Return(0)
+            }
             "XTaskQueueCreate" => {
                 if args.r8 != 0 {
                     let _ = self.vm.write_u64(args.r8, XTASK_QUEUE_HANDLE);
