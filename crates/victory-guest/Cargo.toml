@@ -1,0 +1,18 @@
+[package]
+name = "victory-guest"
+description = "Android x86-64 guest execution foundation: 4 KiB PE32+ mapper, Win64 trampolines, TEB/TLS, and FEXCore JIT bridge."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+victory-pe.workspace = true
+victory-hle.workspace = true
+victory-gpu.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

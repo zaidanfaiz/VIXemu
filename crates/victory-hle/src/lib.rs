@@ -25,6 +25,7 @@ mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 
+pub mod android_d3d12;
 pub mod android_io;
 pub mod android_mem;
 pub mod android_sync;

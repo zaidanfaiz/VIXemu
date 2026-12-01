@@ -17,6 +17,7 @@ victory-core = { path = "crates/victory-core" }
 victory-pe = { path = "crates/victory-pe" }
 victory-loader = { path = "crates/victory-loader" }
 victory-hle = { path = "crates/victory-hle" }
+victory-guest = { path = "crates/victory-guest" }
 victory-gpu = { path = "crates/victory-gpu" }
 victory-shader = { path = "crates/victory-shader" }
 victory-dxil = { path = "crates/victory-dxil" }

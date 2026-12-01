@@ -1304,6 +1304,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-guest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tracing",
+ "victory-gpu",
+ "victory-hle",
+ "victory-pe",
+]
+
+[[package]]
 name = "victory-hle"
 version = "0.1.0"
 dependencies = [
