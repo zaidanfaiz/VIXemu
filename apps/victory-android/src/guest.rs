@@ -295,12 +295,36 @@ fn dispatch_hle_and_spawn_threads(
                     hle.call_count,
                     entry.dll,
                     entry.symbol,
-                    hle.stack_chain(cpu.rsp, 16),
+                    hle.stack_chain(cpu.rsp, 40),
                 );
                 if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock()
                     && v.len() < 16
                 {
                     v.push(line.clone());
+                    let text_lo = hle.image_base;
+                    let text_hi = hle.image_base.wrapping_add(0x5c0_0000);
+                    let mut dumped = 0usize;
+                    for idx in 16u64..40u64 {
+                        if let Ok(slot) = hle.vm.read_u64(cpu.rsp.wrapping_add(idx * 8))
+                            && slot > text_lo + 0x1000
+                            && slot < text_hi
+                        {
+                            let start = slot.saturating_sub(0xc0);
+                            let mut code = [0u8; 192];
+                            if hle.vm.read_bytes(start, &mut code).is_ok() {
+                                let chex: String = code.iter().map(|x| format!("{x:02x}")).collect();
+                                v.push(format!(
+                                    "[WATCHCODE] slot={idx} ret=rva+{:#x} from=rva+{:#x}: {chex}",
+                                    slot - hle.image_base,
+                                    start - hle.image_base,
+                                ));
+                                dumped += 1;
+                                if dumped >= 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 append_log(log_path, &line);
             }
