@@ -80,6 +80,42 @@ struct FindState {
     cursor: usize,
 }
 
+/// Trampoline stub addresses for Android DirectStorage (`XCRDAPI.dll`) COM vtables.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DStorageStubs {
+    pub com_qi: u64,
+    pub com_add_ref: u64,
+    pub com_release: u64,
+    pub com_missing: u64,
+    pub factory_open_file: u64,
+    pub factory_create_status_array: u64,
+    pub factory_set_staging_size: u64,
+    pub factory_create_queue: u64,
+    pub status_is_complete: u64,
+    pub status_get_hresult: u64,
+    pub queue_enqueue_request: u64,
+    pub queue_enqueue_status: u64,
+    pub queue_submit: u64,
+    pub queue_close: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DStorageReq {
+    options: u64,
+    destination: u64,
+    _page_offset: u64,
+    destination_size: u32,
+    source: u64,
+    offset: u64,
+    source_size: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DStorageCmd {
+    Read(DStorageReq),
+    Status { status_va: u64, index: u32 },
+}
+
 /// Stateful Android HLE environment serving Win64 / Xbox GDK guest imports.
 pub struct HleDispatcher {
     pub vm: VirtualMemory,
@@ -123,6 +159,15 @@ pub struct HleDispatcher {
     finds: HashMap<u64, FindState>,
     modules: HashMap<u64, String>,
     srw_locks: HashSet<u64>,
+    ds_factory_obj: u64,
+    ds_file_vtable: u64,
+    ds_status_vtable: u64,
+    ds_queue_vtable: u64,
+    ds_obj_pool_va: u64,
+    ds_obj_next: u64,
+    ds_files: HashMap<u64, (u64, String)>,
+    ds_status: HashMap<u64, Vec<i32>>,
+    ds_queues: HashMap<u64, Vec<DStorageCmd>>,
 }
 
 impl HleDispatcher {
@@ -165,7 +210,134 @@ impl HleDispatcher {
             finds: HashMap::new(),
             modules: HashMap::new(),
             srw_locks: HashSet::new(),
+            ds_factory_obj: 0,
+            ds_file_vtable: 0,
+            ds_status_vtable: 0,
+            ds_queue_vtable: 0,
+            ds_obj_pool_va: 0,
+            ds_obj_next: 0,
+            ds_files: HashMap::new(),
+            ds_status: HashMap::new(),
+            ds_queues: HashMap::new(),
         }
+    }
+
+    /// Allocates guest COM vtables for DirectStorage (`XCRDAPI.dll`) backed by
+    /// HLE trampoline stubs and returns the singleton `IDStorageFactoryX*` VA.
+    pub fn init_dstorage_com(&mut self, s: &DStorageStubs) -> u64 {
+        if self.ds_factory_obj != 0 {
+            return self.ds_factory_obj;
+        }
+        let Ok(page) = self.vm.reserve(None, 4096, Protect::ReadWrite) else {
+            return 0;
+        };
+        if self.vm.commit(page, 4096, Protect::ReadWrite).is_err() {
+            return 0;
+        }
+        if let Ok(pool) = self.vm.reserve(None, 65536, Protect::ReadWrite)
+            && self.vm.commit(pool, 65536, Protect::ReadWrite).is_ok()
+        {
+            self.ds_obj_pool_va = pool;
+            self.ds_obj_next = pool;
+        }
+
+        let factory_obj = page;
+        let factory_vt = page + 0x010; // 16 slots (0x80 bytes)
+        let file_vt = page + 0x100;    // 8 slots (0x40 bytes)
+        let status_vt = page + 0x180;  // 8 slots (0x40 bytes)
+        let queue_vt = page + 0x200;   // 12 slots (0x60 bytes)
+
+        let write_vt = |vm: &mut VirtualMemory, base: u64, slots: &[u64]| {
+            for (i, &fn_va) in slots.iter().enumerate() {
+                let _ = vm.write_u64(base + (i as u64) * 8, fn_va);
+            }
+        };
+
+        let _ = self.vm.write_u64(factory_obj, factory_vt);
+        write_vt(
+            &mut self.vm,
+            factory_vt,
+            &[
+                s.com_qi,
+                s.com_add_ref,
+                s.com_release,
+                s.com_missing,                  // 0x18
+                s.factory_open_file,            // 0x20
+                s.factory_create_status_array,  // 0x28
+                s.com_missing,                  // 0x30
+                s.com_missing,                  // 0x38
+                s.factory_set_staging_size,     // 0x40
+                s.com_missing,                  // 0x48
+                s.factory_create_queue,         // 0x50
+                s.com_missing,
+                s.com_missing,
+                s.com_missing,
+                s.com_missing,
+                s.com_missing,
+            ],
+        );
+        write_vt(
+            &mut self.vm,
+            file_vt,
+            &[
+                s.com_qi,
+                s.com_add_ref,
+                s.com_release,
+                s.com_missing,
+                s.com_missing,
+                s.com_missing,
+                s.com_missing,
+                s.com_missing,
+            ],
+        );
+        write_vt(
+            &mut self.vm,
+            status_vt,
+            &[
+                s.com_qi,
+                s.com_add_ref,
+                s.com_release,
+                s.status_is_complete, // 0x18
+                s.status_get_hresult, // 0x20
+                s.com_missing,
+                s.com_missing,
+                s.com_missing,
+            ],
+        );
+        write_vt(
+            &mut self.vm,
+            queue_vt,
+            &[
+                s.com_qi,
+                s.com_add_ref,
+                s.com_release,
+                s.queue_enqueue_request, // 0x18
+                s.queue_enqueue_status,  // 0x20
+                s.com_missing,           // 0x28
+                s.queue_submit,          // 0x30
+                s.com_missing,           // 0x38
+                s.queue_close,           // 0x40
+                s.com_missing,           // 0x48
+                s.com_missing,           // 0x50
+                s.com_missing,           // 0x58
+            ],
+        );
+
+        self.ds_factory_obj = factory_obj;
+        self.ds_file_vtable = file_vt;
+        self.ds_status_vtable = status_vt;
+        self.ds_queue_vtable = queue_vt;
+        factory_obj
+    }
+
+    fn alloc_ds_object(&mut self, vtable: u64) -> Option<u64> {
+        if self.ds_obj_pool_va == 0 || self.ds_obj_next + 16 > self.ds_obj_pool_va + 65536 {
+            return None;
+        }
+        let va = self.ds_obj_next;
+        self.ds_obj_next += 16;
+        self.vm.write_u64(va, vtable).ok()?;
+        Some(va)
     }
 
     fn read_stack_arg(&self, args: HleCallArgs, index: u64) -> u64 {
@@ -2312,6 +2484,241 @@ impl HleDispatcher {
                 if args.rcx != 0 {
                     let _ = self.vm.write_u64(args.rcx, obj);
                 }
+                HleOutcome::Return(0)
+            }
+            "DStorageGetFactory" => {
+                if args.rdx != 0 && self.ds_factory_obj != 0 {
+                    let _ = self.vm.write_u64(args.rdx, self.ds_factory_obj);
+                    self.path_note = format!("dstorage GetFactory -> {:#x}", self.ds_factory_obj);
+                    HleOutcome::Return(0) // S_OK
+                } else {
+                    HleOutcome::Return(0x8000_4002) // E_NOINTERFACE
+                }
+            }
+            "Com_QueryInterface" if dll == "dstorage.hle" => HleOutcome::Return(0x8000_4002),
+            "Com_AddRef" | "Com_Release" if dll == "dstorage.hle" => HleOutcome::Return(1),
+            "Com_Missing" if dll == "dstorage.hle" => HleOutcome::Return(0x8000_4001),
+            "Factory_SetStagingBufferSize" if dll == "dstorage.hle" => {
+                self.path_note = format!("dstorage SetStagingBufferSize({})", args.rdx as u32);
+                HleOutcome::Return(0)
+            }
+            "Factory_OpenFile" if dll == "dstorage.hle" => {
+                let Ok(path_str) = self.vm.read_utf16_z(args.rdx, 512) else {
+                    return HleOutcome::Return(0x8007_0057); // E_INVALIDARG
+                };
+                let resolved = self.mount.resolve(&path_str);
+                self.note_path("DStorage::OpenFile", args.rdx, true, &path_str, &resolved);
+                let Ok(host_path) = resolved else {
+                    return HleOutcome::Return(0x8007_0002); // ERROR_FILE_NOT_FOUND
+                };
+                match self.files.open(&host_path) {
+                    Ok(handle) => {
+                        let Some(obj_va) = self.alloc_ds_object(self.ds_file_vtable) else {
+                            return HleOutcome::Return(0x8007_000E); // E_OUTOFMEMORY
+                        };
+                        self.ds_files.insert(obj_va, (handle, path_str.clone()));
+                        if args.r9 != 0 {
+                            let _ = self.vm.write_u64(args.r9, obj_va);
+                        }
+                        self.path_note
+                            .push_str(&format!(" ds_file={obj_va:#x} h={handle:#x}"));
+                        HleOutcome::Return(0)
+                    }
+                    Err(err) => {
+                        self.path_note.push_str(&format!(" open=<{err}>"));
+                        HleOutcome::Return(0x8007_0002)
+                    }
+                }
+            }
+            "Factory_CreateStatusArray" if dll == "dstorage.hle" => {
+                let cap = (args.rdx as usize).clamp(1, 65536);
+                let out_va = self.read_stack_arg(args, 0);
+                let Some(obj_va) = self.alloc_ds_object(self.ds_status_vtable) else {
+                    return HleOutcome::Return(0x8007_000E);
+                };
+                self.ds_status.insert(obj_va, vec![0i32; cap]);
+                if out_va != 0 {
+                    let _ = self.vm.write_u64(out_va, obj_va);
+                }
+                self.path_note = format!("dstorage CreateStatusArray(cap={cap}) -> {obj_va:#x}");
+                HleOutcome::Return(0)
+            }
+            "Factory_CreateQueue" if dll == "dstorage.hle" => {
+                let Some(obj_va) = self.alloc_ds_object(self.ds_queue_vtable) else {
+                    return HleOutcome::Return(0x8007_000E);
+                };
+                self.ds_queues.insert(obj_va, Vec::new());
+                if args.r9 != 0 {
+                    let _ = self.vm.write_u64(args.r9, obj_va);
+                }
+                self.path_note = format!("dstorage CreateQueue -> {obj_va:#x}");
+                HleOutcome::Return(0)
+            }
+            "Status_IsComplete" if dll == "dstorage.hle" => {
+                const E_PENDING: i32 = 0x8000_000A_u32 as i32;
+                let idx = args.rdx as usize;
+                let done = self
+                    .ds_status
+                    .get(&args.rcx)
+                    .and_then(|v| v.get(idx))
+                    .is_none_or(|&hr| hr != E_PENDING);
+                HleOutcome::Return(u64::from(done))
+            }
+            "Status_GetHResult" if dll == "dstorage.hle" => {
+                let idx = args.rdx as usize;
+                let hr = self
+                    .ds_status
+                    .get(&args.rcx)
+                    .and_then(|v| v.get(idx))
+                    .copied()
+                    .unwrap_or(0);
+                HleOutcome::Return(u64::from(hr as u32))
+            }
+            "Queue_EnqueueRequest" if dll == "dstorage.hle" => {
+                let req_va = args.rdx;
+                let req = DStorageReq {
+                    options: self.vm.read_u64(req_va).unwrap_or(0),
+                    destination: self.vm.read_u64(req_va + 0x08).unwrap_or(0),
+                    _page_offset: self.vm.read_u64(req_va + 0x10).unwrap_or(0),
+                    destination_size: self.vm.read_u32(req_va + 0x18).unwrap_or(0),
+                    source: self.vm.read_u64(req_va + 0x20).unwrap_or(0),
+                    offset: self.vm.read_u64(req_va + 0x28).unwrap_or(0),
+                    source_size: self.vm.read_u32(req_va + 0x30).unwrap_or(0),
+                };
+                self.ds_queues
+                    .entry(args.rcx)
+                    .or_default()
+                    .push(DStorageCmd::Read(req));
+                HleOutcome::Return(0)
+            }
+            "Queue_EnqueueStatus" if dll == "dstorage.hle" => {
+                const E_PENDING: i32 = 0x8000_000A_u32 as i32;
+                let status_va = args.rdx;
+                let index = args.r8 as u32;
+                if let Some(entries) = self.ds_status.get_mut(&status_va)
+                    && let Some(slot) = entries.get_mut(index as usize)
+                {
+                    *slot = E_PENDING;
+                }
+                self.ds_queues
+                    .entry(args.rcx)
+                    .or_default()
+                    .push(DStorageCmd::Status { status_va, index });
+                HleOutcome::Return(0)
+            }
+            "Queue_Submit" if dll == "dstorage.hle" => {
+                const ZLIB: u64 = 1;
+                const BCPACK: u64 = 0xf << 1;
+                const PAGE_DEST: u64 = 1 << 21;
+                const MEM_SRC: u64 = 1 << 22;
+                const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
+                const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+                const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+
+                let cmds = self
+                    .ds_queues
+                    .get_mut(&args.rcx)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                let mut batch_hr: i32 = 0;
+                let mut reads = 0usize;
+                let mut total_bytes = 0usize;
+                let mut last_opt = 0u64;
+                for cmd in cmds {
+                    match cmd {
+                        DStorageCmd::Read(req) => {
+                            reads += 1;
+                            last_opt = req.options;
+                            let src_len = (req.source_size as usize).min(64 * 1024 * 1024);
+                            let dst_len = (req.destination_size as usize).min(64 * 1024 * 1024);
+                            let mut src = vec![0u8; src_len];
+                            let read_ok = if req.options & MEM_SRC != 0 {
+                                self.vm
+                                    .read_bytes(req.source.wrapping_add(req.offset), &mut src)
+                                    .is_ok()
+                            } else if let Some(&(handle, _)) = self.ds_files.get(&req.source) {
+                                self.files.read_at(handle, req.offset, &mut src).is_ok()
+                            } else {
+                                false
+                            };
+                            if !read_ok {
+                                if batch_hr == 0 {
+                                    batch_hr = E_INVALIDARG;
+                                }
+                                continue;
+                            }
+                            let out_buf: Vec<u8> = if req.options & BCPACK != 0 {
+                                if batch_hr == 0 {
+                                    batch_hr = E_NOTIMPL;
+                                }
+                                continue;
+                            } else if req.options & ZLIB != 0 {
+                                let mut out = vec![0u8; dst_len];
+                                let mut inf = zlib_rs::Inflate::new(true, 15);
+                                let mut in_pos = 0usize;
+                                let mut out_pos = 0usize;
+                                let ok = loop {
+                                    match inf.decompress(
+                                        &src[in_pos..],
+                                        &mut out[out_pos..],
+                                        zlib_rs::InflateFlush::NoFlush,
+                                    ) {
+                                        Ok(zlib_rs::Status::StreamEnd) => break true,
+                                        Ok(zlib_rs::Status::Ok) => {
+                                            let ni = inf.total_in() as usize;
+                                            let no = inf.total_out() as usize;
+                                            if ni == in_pos && no == out_pos {
+                                                break false;
+                                            }
+                                            in_pos = ni;
+                                            out_pos = no;
+                                        }
+                                        _ => break false,
+                                    }
+                                };
+                                if !ok {
+                                    if batch_hr == 0 {
+                                        batch_hr = INVALID_DATA;
+                                    }
+                                    continue;
+                                }
+                                out
+                            } else {
+                                let n = dst_len.min(src.len());
+                                src[..n].to_vec()
+                            };
+                            if req.options & PAGE_DEST != 0 {
+                                if batch_hr == 0 {
+                                    batch_hr = E_NOTIMPL;
+                                }
+                                continue;
+                            }
+                            if self.vm.write_bytes(req.destination, &out_buf).is_err() {
+                                if batch_hr == 0 {
+                                    batch_hr = E_INVALIDARG;
+                                }
+                            } else {
+                                total_bytes += out_buf.len();
+                            }
+                        }
+                        DStorageCmd::Status { status_va, index } => {
+                            if let Some(entries) = self.ds_status.get_mut(&status_va)
+                                && let Some(slot) = entries.get_mut(index as usize)
+                            {
+                                *slot = batch_hr;
+                            }
+                            batch_hr = 0;
+                        }
+                    }
+                }
+                self.path_note = format!(
+                    "dstorage Submit(q={:#x}, reads={reads}, bytes={total_bytes}, opt={last_opt:#x}, hr={batch_hr:#x})",
+                    args.rcx
+                );
+                HleOutcome::Return(0)
+            }
+            "Queue_Close" if dll == "dstorage.hle" => {
+                self.ds_queues.remove(&args.rcx);
                 HleOutcome::Return(0)
             }
             "D3D12ConfigureVirtualMemoryX" => HleOutcome::Return(0),

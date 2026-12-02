@@ -16,7 +16,7 @@ use victory_guest::{
     REQUIRED_PAGE_SIZE, ThreadPool, TrampolineTable, build_selftest_pe, create_backend,
     has_native_fexcore, load_image_bytes, load_tls_template, map_image,
 };
-use victory_hle::android_dispatch::{HleCallArgs, HleDispatcher, HleOutcome, PendingThread};
+use victory_hle::android_dispatch::{DStorageStubs, HleCallArgs, HleDispatcher, HleOutcome, PendingThread};
 use victory_hle::android_sync::WaitResult;
 use victory_hle::android_io::IoBudget;
 use victory_hle::android_mem::VmBudget;
@@ -40,6 +40,7 @@ static MEM_TRACE: AtomicU32 = AtomicU32::new(0);
 /// only the code at that call site can name its source.
 static RET_TRACE: AtomicU32 = AtomicU32::new(0);
 static READ_TRACE: AtomicU32 = AtomicU32::new(32);
+static DS_SUBMIT_TRACE: AtomicU32 = AtomicU32::new(40);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCH_39F6: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCH_LOG: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
@@ -341,6 +342,11 @@ fn dispatch_hle_and_spawn_threads(
             "CreateFileW"
                 | "CreateFileA"
                 | "CreateFile2"
+                | "DStorageGetFactory"
+                | "Factory_OpenFile"
+                | "Factory_CreateQueue"
+                | "Factory_CreateStatusArray"
+                | "Factory_SetStagingBufferSize"
                 | "D3D12CreateDevice"
                 | "D3D12CreateDeviceX"
                 | "D3D12ConfigureVirtualMemoryX"
@@ -389,10 +395,15 @@ fn dispatch_hle_and_spawn_threads(
             && CONV_TRACE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
                 .is_ok();
-        let read_trace = entry.symbol == "ReadFile"
+        let read_trace = (entry.symbol == "ReadFile"
             && READ_TRACE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
-                .is_ok();
+                .is_ok())
+            || (entry.dll == "dstorage.hle"
+                && entry.symbol == "Queue_Submit"
+                && DS_SUBMIT_TRACE
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+                    .is_ok());
         let path_api = conv_trace
             || read_trace
             || matches!(
@@ -739,7 +750,7 @@ fn run_guest_main(
     hle.image_base = mapped.base;
     hle.image_size = mapped.size;
 
-    let pages = ((mapped.import_slots.len() as u64 * 16) / 4096 + 1).max(1);
+    let pages = ((mapped.import_slots.len() as u64 * 16) / 4096 + 2).max(2);
     let mut tramps = match TrampolineTable::new(&mut hle.vm, pages) {
         Ok(t) => t,
         Err(err) => {
@@ -756,6 +767,25 @@ fn run_guest_main(
         set_status(status, format!("{label}:STUBERR"));
         return;
     }
+    let mut ds_stub = |sym: &str| tramps.get_or_insert("dstorage.hle", sym, &mut hle.vm).unwrap_or(0);
+    let ds_stubs = DStorageStubs {
+        com_qi: ds_stub("Com_QueryInterface"),
+        com_add_ref: ds_stub("Com_AddRef"),
+        com_release: ds_stub("Com_Release"),
+        com_missing: ds_stub("Com_Missing"),
+        factory_open_file: ds_stub("Factory_OpenFile"),
+        factory_create_status_array: ds_stub("Factory_CreateStatusArray"),
+        factory_set_staging_size: ds_stub("Factory_SetStagingBufferSize"),
+        factory_create_queue: ds_stub("Factory_CreateQueue"),
+        status_is_complete: ds_stub("Status_IsComplete"),
+        status_get_hresult: ds_stub("Status_GetHResult"),
+        queue_enqueue_request: ds_stub("Queue_EnqueueRequest"),
+        queue_enqueue_status: ds_stub("Queue_EnqueueStatus"),
+        queue_submit: ds_stub("Queue_Submit"),
+        queue_close: ds_stub("Queue_Close"),
+    };
+    let ds_factory_va = hle.init_dstorage_com(&ds_stubs);
+    append_log(log_path, &format!("[PREINIT] dstorage_factory={ds_factory_va:#x}"));
 
     let (relocs, patched) = match load_image_bytes(pe_bytes, &mapped, &mut hle.vm, &tramps) {
         Ok(counts) => counts,
@@ -784,6 +814,7 @@ fn run_guest_main(
         }
         // Reset per-run trace budgets.
         READ_TRACE.store(32, Ordering::Relaxed);
+        DS_SUBMIT_TRACE.store(40, Ordering::Relaxed);
         if let Some(dir) = &game_dir
             && let Ok(rd) = fs::read_dir(dir)
         {
