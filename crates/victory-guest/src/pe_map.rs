@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use victory_hle::android_mem::{ALLOC_GRANULARITY, PAGE_SIZE, Protect, VirtualMemory};
 use victory_pe::{ImageInfo, MACHINE_AMD64};
 
+use crate::teb::StaticTlsTemplate;
 use crate::trampoline::TrampolineTable;
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -226,4 +227,56 @@ fn parse_basereloc_dir(pe_bytes: &[u8]) -> Option<(u32, u32)> {
     let rva = u32::from_le_bytes(pe_bytes[dir..dir + 4].try_into().ok()?);
     let size = u32::from_le_bytes(pe_bytes[dir + 4..dir + 8].try_into().ok()?);
     Some((rva, size))
+}
+
+/// Parsed `IMAGE_TLS_DIRECTORY64` metadata and static TLS template from a mapped PE32+ image.
+#[derive(Clone, Debug, Default)]
+pub struct LoadedTls {
+    pub directory_va: u64,
+    pub start_va: u64,
+    pub end_va: u64,
+    pub index_va: u64,
+    pub callbacks_va: u64,
+    pub zero_fill: u32,
+    pub template: StaticTlsTemplate,
+}
+
+/// Reads `IMAGE_TLS_DIRECTORY64` from the loaded & relocated PE image in `vm`,
+/// initializes `*_tls_index = 0`, and returns the static TLS template to copy
+/// into every guest thread's slot-0 TLS block.
+pub fn load_tls_template(mapped: &MappedImage, vm: &mut VirtualMemory) -> Result<Option<LoadedTls>> {
+    let Some(dir_va) = mapped.tls_directory_va else {
+        return Ok(None);
+    };
+    let start_va = vm.read_u64(dir_va)?;
+    let end_va = vm.read_u64(dir_va + 0x08)?;
+    let index_va = vm.read_u64(dir_va + 0x10)?;
+    let callbacks_va = vm.read_u64(dir_va + 0x18)?;
+    let zero_fill = vm.read_u32(dir_va + 0x20)?;
+
+    if index_va != 0 {
+        let _ = vm.write_u32(index_va, 0);
+    }
+
+    let mut raw_data = Vec::new();
+    if end_va > start_va {
+        let len = end_va - start_va;
+        if len <= 16 * 1024 * 1024 {
+            raw_data.resize(len as usize, 0);
+            vm.read_bytes(start_va, &mut raw_data)?;
+        }
+    }
+
+    Ok(Some(LoadedTls {
+        directory_va: dir_va,
+        start_va,
+        end_va,
+        index_va,
+        callbacks_va,
+        zero_fill,
+        template: StaticTlsTemplate {
+            raw_data,
+            zero_fill: zero_fill as usize,
+        },
+    }))
 }

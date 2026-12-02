@@ -15,10 +15,11 @@ pub use fex::{
     create_backend, has_native_fexcore,
 };
 pub use pe_map::{
-    MappedImage, MappedImportSlot, MappedSection, load_image_bytes, map_image, section_protect,
+    LoadedTls, MappedImage, MappedImportSlot, MappedSection, load_image_bytes, load_tls_template,
+    map_image, section_protect,
 };
 pub use selftest::build_selftest_pe;
-pub use teb::{DEFAULT_STACK_BYTES, GuestThread, MAX_GUEST_THREADS, TebOffsets, ThreadPool};
+pub use teb::{DEFAULT_STACK_BYTES, GuestThread, MAX_GUEST_THREADS, StaticTlsTemplate, TebOffsets, ThreadPool};
 pub use trampoline::{STUB_STRIDE, TrampolineEntry, TrampolineTable, Win64Args, encode_stub};
 
 #[cfg(test)]

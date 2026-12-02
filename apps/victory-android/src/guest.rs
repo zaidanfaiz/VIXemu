@@ -14,7 +14,7 @@ use victory_gpu::vulkan::Budget;
 use victory_guest::{
     CpuContext, DEFAULT_STACK_BYTES, ExitReason, FexConfig, HleStep, JitBackend,
     REQUIRED_PAGE_SIZE, ThreadPool, TrampolineTable, build_selftest_pe, create_backend,
-    has_native_fexcore, load_image_bytes, map_image,
+    has_native_fexcore, load_image_bytes, load_tls_template, map_image,
 };
 use victory_hle::android_dispatch::{HleCallArgs, HleDispatcher, HleOutcome, PendingThread};
 use victory_hle::android_sync::WaitResult;
@@ -38,7 +38,8 @@ static MEM_TRACE: AtomicU32 = AtomicU32::new(300);
 /// the bytes just before it: the write that appends the path's tail happens
 /// between two of these calls with no import in between, so it is inline and
 /// only the code at that call site can name its source.
-static RET_TRACE: AtomicU32 = AtomicU32::new(800);
+static RET_TRACE: AtomicU32 = AtomicU32::new(0);
+static READ_TRACE: AtomicU32 = AtomicU32::new(32);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCH_39F6: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCH_LOG: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
@@ -388,7 +389,12 @@ fn dispatch_hle_and_spawn_threads(
             && CONV_TRACE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
                 .is_ok();
+        let read_trace = entry.symbol == "ReadFile"
+            && READ_TRACE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+                .is_ok();
         let path_api = conv_trace
+            || read_trace
             || matches!(
                 entry.symbol.as_str(),
                 "CreateFileA"
@@ -760,22 +766,8 @@ fn run_guest_main(
             }
             append_log(log_path, &line);
         }
-        for (tag, rva, n) in [
-            ("fn_5c90c20", 0x5c90c20u64, 128usize),
-            ("fn_1f68770", 0x1f68770u64, 128usize),
-            ("ro_6194ec8", 0x6194ec8u64, 32usize),
-        ] {
-            let va = hle.image_base.wrapping_add(rva);
-            let mut buf = vec![0u8; n];
-            if hle.vm.read_bytes(va, &mut buf).is_ok() {
-                let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-                let line = format!("[PREINIT] {tag}@rva+{rva:#x}: {hex}");
-                if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
-                    v.push(line.clone());
-                }
-                append_log(log_path, &line);
-            }
-        }
+        // Reset per-run trace budgets.
+        READ_TRACE.store(32, Ordering::Relaxed);
         if let Some(dir) = &game_dir
             && let Ok(rd) = fs::read_dir(dir)
         {
@@ -798,6 +790,65 @@ fn run_guest_main(
     }
 
     let mut threads = ThreadPool::new();
+    match load_tls_template(&mapped, &mut hle.vm) {
+        Ok(Some(mut tls)) => {
+            let raw_len = tls.template.raw_data.len();
+            let raw_epoch = if raw_len >= 8 {
+                u32::from_le_bytes(tls.template.raw_data[4..8].try_into().unwrap_or([0; 4]))
+            } else {
+                0
+            };
+            let mut epoch_fallback = false;
+            if raw_epoch == 0 {
+                if tls.template.raw_data.len() < 8 {
+                    tls.template.raw_data.resize(8, 0);
+                }
+                // MSVC `_Init_thread_epoch` at [tls_block + 0x4] must start at INT_MIN
+                // (0x8000_0000) so C++11 magic-static guards (`$TSS0 == 0`) run once.
+                tls.template.raw_data[4..8].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+                epoch_fallback = true;
+            }
+            let head_len = tls.template.raw_data.len().min(32);
+            let head_hex: String = tls.template.raw_data[..head_len]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let mut cbs = Vec::new();
+            if tls.callbacks_va != 0 {
+                for i in 0..8u64 {
+                    if let Ok(cb) = hle.vm.read_u64(tls.callbacks_va + i * 8) {
+                        if cb == 0 {
+                            break;
+                        }
+                        cbs.push(format!("{:#x}", cb.wrapping_sub(mapped.base)));
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let line = format!(
+                "[PREINIT] tls_dir={:#x} raw_len={} zero_fill={} index_va={:#x} cbs=[{}] raw_epoch={:#x} fallback={} head={head_hex}",
+                tls.directory_va,
+                raw_len,
+                tls.zero_fill,
+                tls.index_va,
+                cbs.join(","),
+                raw_epoch,
+                epoch_fallback,
+            );
+            if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
+                v.push(line.clone());
+            }
+            append_log(log_path, &line);
+            threads.set_tls_template(tls.template);
+        }
+        Ok(None) => {
+            append_log(log_path, "[PREINIT] tls_dir=none");
+        }
+        Err(err) => {
+            append_log(log_path, &format!("[PREINIT] tls_dir load error: {err:#}"));
+        }
+    }
     let main_thread = match threads.spawn(&mut hle.vm, DEFAULT_STACK_BYTES) {
         Ok(t) => t,
         Err(err) => {

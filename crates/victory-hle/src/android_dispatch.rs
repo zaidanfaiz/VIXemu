@@ -1990,21 +1990,41 @@ impl HleDispatcher {
             "ReadFile" => {
                 let handle = args.rcx;
                 let dst_va = args.rdx;
-                let to_read = (args.r8 as usize).min(1024 * 1024);
-                let offset = self.file_offsets.get(&handle).copied().unwrap_or(0);
+                let to_read = (args.r8 as usize).min(16 * 1024 * 1024);
+                let overlapped_va = self.vm.read_u64(args.rsp + 0x28).unwrap_or(0);
+                let offset = if overlapped_va != 0 {
+                    let lo = self.vm.read_u32(overlapped_va + 0x10).unwrap_or(0) as u64;
+                    let hi = self.vm.read_u32(overlapped_va + 0x14).unwrap_or(0) as u64;
+                    (hi << 32) | lo
+                } else {
+                    self.file_offsets.get(&handle).copied().unwrap_or(0)
+                };
                 let mut tmp = vec![0u8; to_read];
                 match self.files.read_at(handle, offset, &mut tmp) {
                     Ok(n) => {
                         if self.vm.write_bytes(dst_va, &tmp[..n]).is_err() {
+                            self.last_error = 998; // ERROR_NOACCESS
                             return HleOutcome::Return(0);
                         }
-                        self.file_offsets.insert(handle, offset + n as u64);
+                        if overlapped_va != 0 {
+                            let _ = self.vm.write_u64(overlapped_va, 0);
+                            let _ = self.vm.write_u64(overlapped_va + 0x08, n as u64);
+                        } else {
+                            self.file_offsets.insert(handle, offset + n as u64);
+                        }
                         if args.r9 != 0 {
                             let _ = self.vm.write_u32(args.r9, n as u32);
                         }
+                        self.last_error = 0;
+                        self.path_note = format!(
+                            "api=ReadFile h={handle:#x} off={offset} req={to_read} got={n} ov={overlapped_va:#x}"
+                        );
                         HleOutcome::Return(1)
                     }
-                    Err(_) => HleOutcome::Return(0),
+                    Err(_) => {
+                        self.last_error = 6; // ERROR_INVALID_HANDLE
+                        HleOutcome::Return(0)
+                    }
                 }
             }
             "SetFilePointerEx" => {
