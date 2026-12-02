@@ -41,6 +41,7 @@ static MEM_TRACE: AtomicU32 = AtomicU32::new(300);
 static RET_TRACE: AtomicU32 = AtomicU32::new(800);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCH_39F6: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCH_LOG: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
 static SEEN_WINMAIN: std::sync::OnceLock<Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
 
 /// Parsed launcher settings from `victory/launcher.cfg`.
@@ -288,16 +289,19 @@ fn dispatch_hle_and_spawn_threads(
                 } else {
                     String::new()
                 };
-                append_log(
-                    log_path,
-                    &format!(
-                        "[WATCH39F6] #{} {}!{} changed {prev:#x} -> {cur:#x} bytes={hex} chain={}",
-                        hle.call_count,
-                        entry.dll,
-                        entry.symbol,
-                        hle.stack_chain(cpu.rsp, 16),
-                    ),
+                let line = format!(
+                    "[WATCH39F6] #{} {}!{} changed {prev:#x} -> {cur:#x} bytes={hex} chain={}",
+                    hle.call_count,
+                    entry.dll,
+                    entry.symbol,
+                    hle.stack_chain(cpu.rsp, 16),
                 );
+                if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock()
+                    && v.len() < 16
+                {
+                    v.push(line.clone());
+                }
+                append_log(log_path, &line);
             }
         }
         let is_unimpl = hle.unimplemented_calls > prev_unimpl;
@@ -716,11 +720,18 @@ fn run_guest_main(
     };
 
     {
+        if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
+            v.clear();
+        }
         WATCH_39F6.store(hle.vm.read_u64(0x1474539f6).unwrap_or(0), Ordering::Relaxed);
         let mut pre = [0u8; 64];
         if hle.vm.read_bytes(0x1474539e0, &mut pre).is_ok() {
             let hex: String = pre.iter().map(|b| format!("{b:02x}")).collect();
-            append_log(log_path, &format!("[PREINIT] global_39e0@0x1474539e0: {hex}"));
+            let line = format!("[PREINIT] global_39e0@0x1474539e0: {hex}");
+            if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
+                v.push(line.clone());
+            }
+            append_log(log_path, &line);
         }
         if let Some(dir) = &game_dir
             && let Ok(rd) = fs::read_dir(dir)
@@ -735,7 +746,11 @@ fn run_guest_main(
                 .collect();
             names.sort();
             names.truncate(40);
-            append_log(log_path, &format!("[GAMEDIR] {}", names.join(", ")));
+            let line = format!("[GAMEDIR] {}", names.join(", "));
+            if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
+                v.push(line.clone());
+            }
+            append_log(log_path, &line);
         }
     }
 
@@ -873,6 +888,11 @@ fn run_guest_main(
         }
     };
 
+    if let Ok(v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        for line in v.iter() {
+            append_log(log_path, &format!("[TAIL] {line}"));
+        }
+    }
     append_log(
         log_path,
         &format!("Finished: {final_tag} (total_calls={calls}, unimplemented={unimpl})"),
