@@ -1332,6 +1332,61 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(0)
             }
+            "strcpy" => {
+                if args.rcx != 0 && args.rdx != 0 {
+                    let mut out = self.read_cbytes(args.rdx, 65536);
+                    out.push(0);
+                    let _ = self.vm.write_bytes(args.rcx, &out);
+                }
+                HleOutcome::Return(args.rcx)
+            }
+            "strncpy" => {
+                let count = (args.r8 as usize).min(65536);
+                if args.rcx != 0 && args.rdx != 0 && count > 0 {
+                    let src_b = self.read_cbytes(args.rdx, count);
+                    let mut out = vec![0u8; count];
+                    let n = src_b.len().min(count);
+                    out[..n].copy_from_slice(&src_b[..n]);
+                    let _ = self.vm.write_bytes(args.rcx, &out);
+                }
+                HleOutcome::Return(args.rcx)
+            }
+            "strcat" => {
+                if args.rcx != 0 && args.rdx != 0 {
+                    let mut out = self.read_cbytes(args.rcx, 65536);
+                    let src_b = self.read_cbytes(args.rdx, 65536);
+                    out.extend_from_slice(&src_b);
+                    out.push(0);
+                    let _ = self.vm.write_bytes(args.rcx, &out);
+                }
+                HleOutcome::Return(args.rcx)
+            }
+            "wcscpy" => {
+                if args.rcx != 0 && args.rdx != 0 {
+                    let units = self.read_wunits(args.rdx, 65536);
+                    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+                    for u in units {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&0u16.to_le_bytes());
+                    let _ = self.vm.write_bytes(args.rcx, &bytes);
+                }
+                HleOutcome::Return(args.rcx)
+            }
+            "wcscat" => {
+                if args.rcx != 0 && args.rdx != 0 {
+                    let mut units = self.read_wunits(args.rcx, 65536);
+                    let src_u = self.read_wunits(args.rdx, 65536);
+                    units.extend_from_slice(&src_u);
+                    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+                    for u in units {
+                        bytes.extend_from_slice(&u.to_le_bytes());
+                    }
+                    bytes.extend_from_slice(&0u16.to_le_bytes());
+                    let _ = self.vm.write_bytes(args.rcx, &bytes);
+                }
+                HleOutcome::Return(args.rcx)
+            }
             "strcpy_s" => {
                 let cap = args.rdx as usize;
                 self.note_copy(symbol, args.rcx, args.r8, cap as u64);
@@ -1799,6 +1854,75 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(1)
             }
+            "malloc" | "_aligned_malloc" => {
+                let bytes = args.rcx.max(16);
+                let Ok(base) = self.vm.reserve(None, bytes, Protect::ReadWrite) else {
+                    return HleOutcome::Return(0);
+                };
+                if self.vm.commit(base, bytes, Protect::ReadWrite).is_err() {
+                    let _ = self.vm.release(base);
+                    return HleOutcome::Return(0);
+                }
+                self.heap_allocs.insert(base, bytes);
+                HleOutcome::Return(base)
+            }
+            "calloc" => {
+                let bytes = args.rcx.saturating_mul(args.rdx).max(16);
+                let Ok(base) = self.vm.reserve(None, bytes, Protect::ReadWrite) else {
+                    return HleOutcome::Return(0);
+                };
+                if self.vm.commit(base, bytes, Protect::ReadWrite).is_err() {
+                    let _ = self.vm.release(base);
+                    return HleOutcome::Return(0);
+                }
+                self.heap_allocs.insert(base, bytes);
+                HleOutcome::Return(base)
+            }
+            "realloc" => {
+                let old_ptr = args.rcx;
+                let new_bytes = args.rdx.max(16);
+                if old_ptr == 0 {
+                    let Ok(base) = self.vm.reserve(None, new_bytes, Protect::ReadWrite) else {
+                        return HleOutcome::Return(0);
+                    };
+                    if self.vm.commit(base, new_bytes, Protect::ReadWrite).is_err() {
+                        let _ = self.vm.release(base);
+                        return HleOutcome::Return(0);
+                    }
+                    self.heap_allocs.insert(base, new_bytes);
+                    return HleOutcome::Return(base);
+                }
+                let old_bytes = self.heap_allocs.get(&old_ptr).copied().unwrap_or(0);
+                let Ok(base) = self.vm.reserve(None, new_bytes, Protect::ReadWrite) else {
+                    return HleOutcome::Return(0);
+                };
+                if self.vm.commit(base, new_bytes, Protect::ReadWrite).is_err() {
+                    let _ = self.vm.release(base);
+                    return HleOutcome::Return(0);
+                }
+                let copy_len = (old_bytes.min(new_bytes) as usize).min(64 * 1024 * 1024);
+                if copy_len > 0 {
+                    let mut tmp = vec![0u8; copy_len];
+                    if self.vm.read_bytes(old_ptr, &mut tmp).is_ok() {
+                        let _ = self.vm.write_bytes(base, &tmp);
+                    }
+                }
+                if self.heap_allocs.remove(&old_ptr).is_some() {
+                    let _ = self.vm.release(old_ptr);
+                }
+                self.heap_allocs.insert(base, new_bytes);
+                HleOutcome::Return(base)
+            }
+            "free" | "_aligned_free" => {
+                if args.rcx != 0 && self.heap_allocs.remove(&args.rcx).is_some() {
+                    let _ = self.vm.release(args.rcx);
+                }
+                HleOutcome::Return(0)
+            }
+            "_msize" => {
+                let sz = self.heap_allocs.get(&args.rcx).copied().unwrap_or(0);
+                HleOutcome::Return(sz)
+            }
             "GetSystemInfo" | "GetNativeSystemInfo" => {
                 if args.rcx != 0 {
                     let _ = self.vm.write_u32(args.rcx + 4, PAGE_SIZE as u32);
@@ -2242,6 +2366,16 @@ impl HleDispatcher {
                     }
                     Err(_) => HleOutcome::Return(0),
                 }
+            }
+            "GetFileTime" => {
+                const DEFAULT_FILETIME: u64 = 0x01DB_0000_0000_0000;
+                for out_va in [args.rdx, args.r8, args.r9] {
+                    if out_va != 0 {
+                        let _ = self.vm.write_u64(out_va, DEFAULT_FILETIME);
+                    }
+                }
+                self.last_error = 0;
+                HleOutcome::Return(1)
             }
             "GetFileAttributesA" => {
                 let path_str = self.read_cstr(args.rcx, 512);
