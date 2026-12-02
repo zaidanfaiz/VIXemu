@@ -30,7 +30,7 @@ static POST_GI_TRACE: AtomicU32 = AtomicU32::new(0);
 static CONV_TRACE: AtomicU32 = AtomicU32::new(160);
 /// String-producing calls traced after startup, so what the guest's own
 /// strings contain can be compared with what our formatters wrote.
-static STR_TRACE: AtomicU32 = AtomicU32::new(200);
+static STR_TRACE: AtomicU32 = AtomicU32::new(0);
 /// Block copies traced after startup: the path that stops the title is built
 /// by a copy, so the copy that introduces the unknown bytes names its source.
 static MEM_TRACE: AtomicU32 = AtomicU32::new(0);
@@ -700,11 +700,42 @@ fn spawn_guest_worker_thread(
                 gs_base: gt.teb_va,
                 ..CpuContext::default()
             };
-            let _ = jit.run_thread_with_hle(&mut ctx, &mut |id, c| {
+            let worker_outcome = jit.run_thread_with_hle(&mut ctx, &mut |id, c| {
                 dispatch_hle_and_spawn_threads(
                     &label, id, c, &hle_arc, &tramps, &threads, &jit, &log_path, &status, &seen_unimpl, &stop_flag,
                 )
             });
+            if let Ok(ExitReason::Fault { addr, rip }) = worker_outcome {
+                if let Ok(hle) = hle_arc.lock() {
+                    let line = format!(
+                        "[WORKER FAULT] tid={} addr={:#x} rip={} rsp={:#x} rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} r9={:#x} chain={}",
+                        gt.tid,
+                        addr,
+                        hle.addr_label(rip),
+                        ctx.rsp,
+                        ctx.rax,
+                        ctx.rcx,
+                        ctx.rdx,
+                        ctx.r8,
+                        ctx.r9,
+                        hle.stack_chain(ctx.rsp, 16),
+                    );
+                    append_log(&log_path, &line);
+                    let start = rip.saturating_sub(0x40);
+                    let mut code = [0u8; 96];
+                    if rip >= 0x1_0000 && hle.vm.read_bytes(start, &mut code).is_ok() {
+                        let hex: String = code.iter().map(|b| format!("{b:02x}")).collect();
+                        append_log(
+                            &log_path,
+                            &format!(
+                                "[WORKER DUMP] tid={} from={} (fault_off=+0x40): {hex}",
+                                gt.tid,
+                                hle.addr_label(start),
+                            ),
+                        );
+                    }
+                }
+            }
             if let (Ok(mut hle), Ok(mut tp)) = (hle_arc.lock(), threads.lock()) {
                 let _ = tp.exit(gt.tid, &mut hle.vm);
             }

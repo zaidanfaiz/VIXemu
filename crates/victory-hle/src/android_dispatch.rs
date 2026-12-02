@@ -159,6 +159,7 @@ pub struct HleDispatcher {
     finds: HashMap<u64, FindState>,
     modules: HashMap<u64, String>,
     srw_locks: HashSet<u64>,
+    rand_state: u32,
     ds_factory_obj: u64,
     ds_file_vtable: u64,
     ds_status_vtable: u64,
@@ -210,6 +211,7 @@ impl HleDispatcher {
             finds: HashMap::new(),
             modules: HashMap::new(),
             srw_locks: HashSet::new(),
+            rand_state: 1,
             ds_factory_obj: 0,
             ds_file_vtable: 0,
             ds_status_vtable: 0,
@@ -1331,6 +1333,140 @@ impl HleDispatcher {
                     let _ = self.vm.write_bytes(args.rcx, &bytes);
                 }
                 HleOutcome::Return(0)
+            }
+            "wcscmp" => {
+                let a = self.read_wunits(args.rcx, 65536);
+                let b = self.read_wunits(args.rdx, 65536);
+                let ord = match a.cmp(&b) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                HleOutcome::Return(ord)
+            }
+            "wcsncmp" => {
+                let n = (args.r8 as usize).min(65536);
+                let a = self.read_wunits(args.rcx, n);
+                let b = self.read_wunits(args.rdx, n);
+                let ord = match a.cmp(&b) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                HleOutcome::Return(ord)
+            }
+            "_wcsicmp" => {
+                let a: Vec<u16> = self
+                    .read_wunits(args.rcx, 65536)
+                    .into_iter()
+                    .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })
+                    .collect();
+                let b: Vec<u16> = self
+                    .read_wunits(args.rdx, 65536)
+                    .into_iter()
+                    .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })
+                    .collect();
+                let ord = match a.cmp(&b) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                HleOutcome::Return(ord)
+            }
+            "_wcsnicmp" => {
+                let n = (args.r8 as usize).min(65536);
+                let a: Vec<u16> = self
+                    .read_wunits(args.rcx, n)
+                    .into_iter()
+                    .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })
+                    .collect();
+                let b: Vec<u16> = self
+                    .read_wunits(args.rdx, n)
+                    .into_iter()
+                    .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })
+                    .collect();
+                let ord = match a.cmp(&b) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                HleOutcome::Return(ord)
+            }
+            "atoi" | "atol" | "_atoi64" => {
+                let s = self.read_cstr(args.rcx, 64);
+                let trimmed = s.trim_start();
+                let mut end = 0usize;
+                for (i, ch) in trimmed.char_indices() {
+                    if (i == 0 && (ch == '+' || ch == '-')) || ch.is_ascii_digit() {
+                        end = i + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let val = trimmed[..end].parse::<i64>().unwrap_or(0);
+                if symbol == "_atoi64" {
+                    HleOutcome::Return(val as u64)
+                } else {
+                    HleOutcome::Return((val as i32 as i64) as u64)
+                }
+            }
+            "strtol" | "strtoul" => {
+                let s = self.read_cstr(args.rcx, 128);
+                let base_arg = args.r8 as i32;
+                let leading_ws = s.len() - s.trim_start().len();
+                let rest = &s[leading_ws..];
+                let (neg, rest_after_sign, sign_len) = if let Some(r) = rest.strip_prefix('-') {
+                    (true, r, 1usize)
+                } else if let Some(r) = rest.strip_prefix('+') {
+                    (false, r, 1usize)
+                } else {
+                    (false, rest, 0usize)
+                };
+                let (radix, digits_str, prefix_len) = if base_arg == 0 {
+                    if let Some(r) = rest_after_sign.strip_prefix("0x").or_else(|| rest_after_sign.strip_prefix("0X")) {
+                        (16u32, r, 2usize)
+                    } else if rest_after_sign.starts_with('0') && rest_after_sign.len() > 1 {
+                        (8u32, rest_after_sign, 0usize)
+                    } else {
+                        (10u32, rest_after_sign, 0usize)
+                    }
+                } else if base_arg == 16 {
+                    if let Some(r) = rest_after_sign.strip_prefix("0x").or_else(|| rest_after_sign.strip_prefix("0X")) {
+                        (16u32, r, 2usize)
+                    } else {
+                        (16u32, rest_after_sign, 0usize)
+                    }
+                } else {
+                    ((base_arg.clamp(2, 36)) as u32, rest_after_sign, 0usize)
+                };
+                let mut consumed = 0usize;
+                let mut acc: u64 = 0;
+                for (i, ch) in digits_str.char_indices() {
+                    if let Some(d) = ch.to_digit(radix) {
+                        acc = acc.saturating_mul(u64::from(radix)).saturating_add(u64::from(d));
+                        consumed = i + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if args.rdx != 0 {
+                    let end_va = if consumed == 0 {
+                        args.rcx
+                    } else {
+                        args.rcx.wrapping_add((leading_ws + sign_len + prefix_len + consumed) as u64)
+                    };
+                    let _ = self.vm.write_u64(args.rdx, end_va);
+                }
+                let res = if neg { acc.wrapping_neg() } else { acc };
+                HleOutcome::Return(u64::from(res as u32))
+            }
+            "srand" => {
+                self.rand_state = args.rcx as u32;
+                HleOutcome::Return(0)
+            }
+            "rand" => {
+                self.rand_state = self.rand_state.wrapping_mul(214_013).wrapping_add(2_531_011);
+                HleOutcome::Return(u64::from((self.rand_state >> 16) & 0x7FFF))
             }
             "strcpy" => {
                 if args.rcx != 0 && args.rdx != 0 {
