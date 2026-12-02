@@ -760,6 +760,22 @@ fn run_guest_main(
             }
             append_log(log_path, &line);
         }
+        for (tag, rva, n) in [
+            ("fn_5c90c20", 0x5c90c20u64, 128usize),
+            ("fn_1f68770", 0x1f68770u64, 128usize),
+            ("ro_6194ec8", 0x6194ec8u64, 32usize),
+        ] {
+            let va = hle.image_base.wrapping_add(rva);
+            let mut buf = vec![0u8; n];
+            if hle.vm.read_bytes(va, &mut buf).is_ok() {
+                let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+                let line = format!("[PREINIT] {tag}@rva+{rva:#x}: {hex}");
+                if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
+                    v.push(line.clone());
+                }
+                append_log(log_path, &line);
+            }
+        }
         if let Some(dir) = &game_dir
             && let Ok(rd) = fs::read_dir(dir)
         {
