@@ -960,16 +960,18 @@ impl HleDispatcher {
                 // If the title's Scarlett G: device singleton (0x1478f5e80) has a NULL
                 // vtable, bind it to the adjacent initialized Win32 fiDeviceLocal header
                 // at 0x1478f5eb0 so both G:/ and packroot:/ dispatch through CreateFileW.
+                let g_dev = self.image_base.wrapping_add(0x78f5e80);
+                let g_hdr = self.image_base.wrapping_add(0x78f5eb0);
                 if n == 2
                     && a.as_slice() == b"g:"
                     && b.as_slice() == b"g:"
-                    && self.vm.read_u64(0x1478f5e80).unwrap_or(1) == 0
+                    && self.vm.read_u64(g_dev).unwrap_or(1) == 0
                 {
                     let mut hdr = [0u8; 16];
-                    if self.vm.read_bytes(0x1478f5eb0, &mut hdr).is_ok()
+                    if self.vm.read_bytes(g_hdr, &mut hdr).is_ok()
                         && u64::from_le_bytes(hdr[0..8].try_into().unwrap_or([0; 8])) != 0
                     {
-                        let _ = self.vm.write_bytes(0x1478f5e80, &hdr);
+                        let _ = self.vm.write_bytes(g_dev, &hdr);
                     }
                 }
                 let ord = match a.cmp(&b) {

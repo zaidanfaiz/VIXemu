@@ -280,11 +280,12 @@ fn dispatch_hle_and_spawn_threads(
         } else {
             hle.dispatch(&entry.dll, &entry.symbol, args)
         };
-        if let Ok(cur) = hle.vm.read_u64(0x1474539f6) {
+        let watch_va = hle.image_base.wrapping_add(0x74539f6);
+        if let Ok(cur) = hle.vm.read_u64(watch_va) {
             let prev = WATCH_39F6.swap(cur, Ordering::Relaxed);
             if cur != prev {
                 let mut b = [0u8; 32];
-                let hex = if hle.vm.read_bytes(0x1474539f6, &mut b).is_ok() {
+                let hex = if hle.vm.read_bytes(watch_va, &mut b).is_ok() {
                     b.iter().map(|x| format!("{x:02x}")).collect::<String>()
                 } else {
                     String::new()
@@ -723,11 +724,13 @@ fn run_guest_main(
         if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
             v.clear();
         }
-        WATCH_39F6.store(hle.vm.read_u64(0x1474539f6).unwrap_or(0), Ordering::Relaxed);
+        let watch_va = hle.image_base.wrapping_add(0x74539f6);
+        let pre_va = hle.image_base.wrapping_add(0x74539e0);
+        WATCH_39F6.store(hle.vm.read_u64(watch_va).unwrap_or(0), Ordering::Relaxed);
         let mut pre = [0u8; 64];
-        if hle.vm.read_bytes(0x1474539e0, &mut pre).is_ok() {
+        if hle.vm.read_bytes(pre_va, &mut pre).is_ok() {
             let hex: String = pre.iter().map(|b| format!("{b:02x}")).collect();
-            let line = format!("[PREINIT] global_39e0@0x1474539e0: {hex}");
+            let line = format!("[PREINIT] global_39e0@{pre_va:#x}: {hex}");
             if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
                 v.push(line.clone());
             }
@@ -872,12 +875,13 @@ fn run_guest_main(
                 if let Ok(ret_va0) = hle.vm.read_u64(ctx.rsp) {
                     dump_va("ret_0", ret_va0);
                 }
-                dump_va("worker_478", 0x144ffe1b0);
-                dump_va("global_e80", 0x1478f5e80);
-                dump_va("post_39e0", 0x1474539e0);
-                dump_va("caller_eb20", 0x14056eb20);
-                dump_va("caller_eb60", 0x14056eb60);
-                dump_va("cfw_8250", 0x1428c8250);
+                let base = hle.image_base;
+                dump_va("worker_478", base.wrapping_add(0x4ffe1b0));
+                dump_va("global_e80", base.wrapping_add(0x78f5e80));
+                dump_va("post_39e0", base.wrapping_add(0x74539e0));
+                dump_va("caller_eb20", base.wrapping_add(0x56eb20));
+                dump_va("caller_eb60", base.wrapping_add(0x56eb60));
+                dump_va("cfw_8250", base.wrapping_add(0x28c8250));
             }
             format!("{label}:FAULT CALLS:{calls}")
         }
