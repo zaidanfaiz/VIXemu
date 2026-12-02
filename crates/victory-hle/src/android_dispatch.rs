@@ -182,9 +182,9 @@ impl HleDispatcher {
         va
     }
 
-    fn read_cstr(&self, addr: u64, max_len: usize) -> String {
+    fn read_cbytes(&self, addr: u64, max_len: usize) -> Vec<u8> {
         if addr == 0 {
-            return String::new();
+            return Vec::new();
         }
         let mut out = Vec::new();
         for i in 0..max_len {
@@ -194,7 +194,30 @@ impl HleDispatcher {
             }
             out.push(b[0]);
         }
-        String::from_utf8_lossy(&out).into_owned()
+        out
+    }
+
+    fn read_wunits(&self, addr: u64, max_units: usize) -> Vec<u16> {
+        if addr == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for i in 0..max_units {
+            let mut b = [0u8; 2];
+            if self.vm.read_bytes(addr + (i as u64) * 2, &mut b).is_err() {
+                break;
+            }
+            let unit = u16::from_le_bytes(b);
+            if unit == 0 {
+                break;
+            }
+            out.push(unit);
+        }
+        out
+    }
+
+    fn read_cstr(&self, addr: u64, max_len: usize) -> String {
+        String::from_utf8_lossy(&self.read_cbytes(addr, max_len)).into_owned()
     }
 
     /// Hex of up to 48 guest bytes at `va`, so a path a title hands us can be
@@ -876,17 +899,17 @@ impl HleDispatcher {
                 HleOutcome::Return(0)
             }
             "strlen" => {
-                let s = self.read_cstr(args.rcx, 65536);
+                let s = self.read_cbytes(args.rcx, 65536);
                 HleOutcome::Return(s.len() as u64)
             }
             "wcslen" => {
-                let s = self.vm.read_utf16_z(args.rcx, 65536).unwrap_or_default();
-                HleOutcome::Return(s.encode_utf16().count() as u64)
+                let s = self.read_wunits(args.rcx, 65536);
+                HleOutcome::Return(s.len() as u64)
             }
             "strcmp" => {
-                let a = self.read_cstr(args.rcx, 4096);
-                let b = self.read_cstr(args.rdx, 4096);
-                let ord = match a.as_bytes().cmp(b.as_bytes()) {
+                let a = self.read_cbytes(args.rcx, 4096);
+                let b = self.read_cbytes(args.rdx, 4096);
+                let ord = match a.cmp(&b) {
                     std::cmp::Ordering::Less => (-1i64) as u64,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
@@ -895,9 +918,9 @@ impl HleDispatcher {
             }
             "strncmp" => {
                 let n = (args.r8 as usize).min(4096);
-                let a = self.read_cstr(args.rcx, n);
-                let b = self.read_cstr(args.rdx, n);
-                let ord = match a.as_bytes().cmp(b.as_bytes()) {
+                let a = self.read_cbytes(args.rcx, n);
+                let b = self.read_cbytes(args.rdx, n);
+                let ord = match a.cmp(&b) {
                     std::cmp::Ordering::Less => (-1i64) as u64,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
@@ -905,9 +928,17 @@ impl HleDispatcher {
                 HleOutcome::Return(ord)
             }
             "_stricmp" => {
-                let a = self.read_cstr(args.rcx, 4096).to_ascii_lowercase();
-                let b = self.read_cstr(args.rdx, 4096).to_ascii_lowercase();
-                let ord = match a.as_bytes().cmp(b.as_bytes()) {
+                let a: Vec<u8> = self
+                    .read_cbytes(args.rcx, 4096)
+                    .into_iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let b: Vec<u8> = self
+                    .read_cbytes(args.rdx, 4096)
+                    .into_iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let ord = match a.cmp(&b) {
                     std::cmp::Ordering::Less => (-1i64) as u64,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
@@ -916,14 +947,22 @@ impl HleDispatcher {
             }
             "_strnicmp" => {
                 let n = (args.r8 as usize).min(4096);
-                let a = self.read_cstr(args.rcx, n).to_ascii_lowercase();
-                let b = self.read_cstr(args.rdx, n).to_ascii_lowercase();
+                let a: Vec<u8> = self
+                    .read_cbytes(args.rcx, n)
+                    .into_iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let b: Vec<u8> = self
+                    .read_cbytes(args.rdx, n)
+                    .into_iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
                 // If the title's Scarlett G: device singleton (0x1478f5e80) has a NULL
                 // vtable, bind it to the adjacent initialized Win32 fiDeviceLocal header
                 // at 0x1478f5eb0 so both G:/ and packroot:/ dispatch through CreateFileW.
                 if n == 2
-                    && a == "g:"
-                    && b == "g:"
+                    && a.as_slice() == b"g:"
+                    && b.as_slice() == b"g:"
                     && self.vm.read_u64(0x1478f5e80).unwrap_or(1) == 0
                 {
                     let mut hdr = [0u8; 16];
@@ -933,7 +972,7 @@ impl HleDispatcher {
                         let _ = self.vm.write_bytes(0x1478f5e80, &hdr);
                     }
                 }
-                let ord = match a.as_bytes().cmp(b.as_bytes()) {
+                let ord = match a.cmp(&b) {
                     std::cmp::Ordering::Less => (-1i64) as u64,
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
@@ -1086,9 +1125,9 @@ impl HleDispatcher {
                 let cap = args.rdx as usize;
                 self.note_copy(symbol, args.rcx, args.r8, (cap as u64) * 2);
                 if args.rcx != 0 && args.r8 != 0 && cap > 0 {
-                    let s = self.vm.read_utf16_z(args.r8, cap.saturating_sub(1)).unwrap_or_default();
-                    let mut bytes = Vec::with_capacity((s.len() + 1) * 2);
-                    for u in s.encode_utf16().take(cap.saturating_sub(1)) {
+                    let units = self.read_wunits(args.r8, cap.saturating_sub(1));
+                    let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+                    for u in units {
                         bytes.extend_from_slice(&u.to_le_bytes());
                     }
                     bytes.extend_from_slice(&0u16.to_le_bytes());
@@ -1100,11 +1139,12 @@ impl HleDispatcher {
                 let cap = args.rdx as usize;
                 self.note_copy(symbol, args.rcx, args.r8, (cap as u64) * 2);
                 if args.rcx != 0 && args.r8 != 0 && cap > 0 {
-                    let mut dst = self.vm.read_utf16_z(args.rcx, cap).unwrap_or_default();
-                    let src_s = self.vm.read_utf16_z(args.r8, cap).unwrap_or_default();
-                    dst.push_str(&src_s);
-                    let mut bytes = Vec::new();
-                    for u in dst.encode_utf16().take(cap.saturating_sub(1)) {
+                    let mut dst = self.read_wunits(args.rcx, cap);
+                    let src_u = self.read_wunits(args.r8, cap);
+                    dst.extend_from_slice(&src_u);
+                    dst.truncate(cap.saturating_sub(1));
+                    let mut bytes = Vec::with_capacity((dst.len() + 1) * 2);
+                    for u in dst {
                         bytes.extend_from_slice(&u.to_le_bytes());
                     }
                     bytes.extend_from_slice(&0u16.to_le_bytes());
@@ -1116,8 +1156,7 @@ impl HleDispatcher {
                 let cap = args.rdx as usize;
                 self.note_copy(symbol, args.rcx, args.r8, cap as u64);
                 if args.rcx != 0 && args.r8 != 0 && cap > 0 {
-                    let s = self.read_cstr(args.r8, cap.saturating_sub(1));
-                    let mut out = s.into_bytes();
+                    let mut out = self.read_cbytes(args.r8, cap.saturating_sub(1));
                     out.truncate(cap.saturating_sub(1));
                     out.push(0);
                     let _ = self.vm.write_bytes(args.rcx, &out);
@@ -1128,10 +1167,9 @@ impl HleDispatcher {
                 let cap = args.rdx as usize;
                 self.note_copy(symbol, args.rcx, args.r8, cap as u64);
                 if args.rcx != 0 && args.r8 != 0 && cap > 0 {
-                    let mut dst = self.read_cstr(args.rcx, cap);
-                    let src_s = self.read_cstr(args.r8, cap);
-                    dst.push_str(&src_s);
-                    let mut out = dst.into_bytes();
+                    let mut out = self.read_cbytes(args.rcx, cap);
+                    let src_b = self.read_cbytes(args.r8, cap);
+                    out.extend_from_slice(&src_b);
                     out.truncate(cap.saturating_sub(1));
                     out.push(0);
                     let _ = self.vm.write_bytes(args.rcx, &out);
@@ -1139,47 +1177,39 @@ impl HleDispatcher {
                 HleOutcome::Return(0)
             }
             "strcspn" => {
-                let s = self.read_cstr(args.rcx, 65536);
-                let reject = self.read_cstr(args.rdx, 256);
-                let reject_bytes = reject.as_bytes();
+                let s = self.read_cbytes(args.rcx, 65536);
+                let reject = self.read_cbytes(args.rdx, 256);
                 let pos = s
-                    .as_bytes()
                     .iter()
-                    .position(|b| reject_bytes.contains(b))
+                    .position(|b| reject.contains(b))
                     .unwrap_or(s.len());
                 HleOutcome::Return(pos as u64)
             }
             "strspn" => {
-                let s = self.read_cstr(args.rcx, 65536);
-                let accept = self.read_cstr(args.rdx, 256);
-                let accept_bytes = accept.as_bytes();
+                let s = self.read_cbytes(args.rcx, 65536);
+                let accept = self.read_cbytes(args.rdx, 256);
                 let pos = s
-                    .as_bytes()
                     .iter()
-                    .position(|b| !accept_bytes.contains(b))
+                    .position(|b| !accept.contains(b))
                     .unwrap_or(s.len());
                 HleOutcome::Return(pos as u64)
             }
             "wcscspn" => {
-                let s = self.vm.read_utf16_z(args.rcx, 65536).unwrap_or_default();
-                let reject = self.vm.read_utf16_z(args.rdx, 256).unwrap_or_default();
-                let reject_u16: Vec<u16> = reject.encode_utf16().collect();
-                let s_u16: Vec<u16> = s.encode_utf16().collect();
-                let pos = s_u16
+                let s = self.read_wunits(args.rcx, 65536);
+                let reject = self.read_wunits(args.rdx, 256);
+                let pos = s
                     .iter()
-                    .position(|u| reject_u16.contains(u))
-                    .unwrap_or(s_u16.len());
+                    .position(|u| reject.contains(u))
+                    .unwrap_or(s.len());
                 HleOutcome::Return(pos as u64)
             }
             "wcsspn" => {
-                let s = self.vm.read_utf16_z(args.rcx, 65536).unwrap_or_default();
-                let accept = self.vm.read_utf16_z(args.rdx, 256).unwrap_or_default();
-                let accept_u16: Vec<u16> = accept.encode_utf16().collect();
-                let s_u16: Vec<u16> = s.encode_utf16().collect();
-                let pos = s_u16
+                let s = self.read_wunits(args.rcx, 65536);
+                let accept = self.read_wunits(args.rdx, 256);
+                let pos = s
                     .iter()
-                    .position(|u| !accept_u16.contains(u))
-                    .unwrap_or(s_u16.len());
+                    .position(|u| !accept.contains(u))
+                    .unwrap_or(s.len());
                 HleOutcome::Return(pos as u64)
             }
             "strtok_s" => {
@@ -1193,7 +1223,7 @@ impl HleDispatcher {
                 if p == 0 {
                     return HleOutcome::Return(0);
                 }
-                let delim = self.read_cstr(args.rdx, 256).into_bytes();
+                let delim = self.read_cbytes(args.rdx, 256);
                 let mut b = [0u8; 1];
                 // Skip leading delimiters
                 for _ in 0..65536 {
@@ -1914,14 +1944,17 @@ impl HleDispatcher {
                 let resolved = self.mount.resolve(&path_str);
                 self.note_path(symbol, args.rcx, false, &path_str, &resolved);
                 let Ok(host_path) = resolved else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 match self.files.open(&host_path) {
                     Ok(handle) => {
+                        self.last_error = 0;
                         self.file_offsets.insert(handle, 0);
                         HleOutcome::Return(handle)
                     }
                     Err(error) => {
+                        self.last_error = 2; // ERROR_FILE_NOT_FOUND
                         self.path_note.push_str(&format!(" open=<{error}>"));
                         HleOutcome::Return(INVALID_HANDLE_VALUE)
                     }
@@ -1929,20 +1962,24 @@ impl HleDispatcher {
             }
             "CreateFileW" | "CreateFile2" => {
                 let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     self.path_note = format!("api={symbol} va={:#x} <unreadable>", args.rcx);
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 let resolved = self.mount.resolve(&path_str);
                 self.note_path(symbol, args.rcx, true, &path_str, &resolved);
                 let Ok(host_path) = resolved else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 match self.files.open(&host_path) {
                     Ok(handle) => {
+                        self.last_error = 0;
                         self.file_offsets.insert(handle, 0);
                         HleOutcome::Return(handle)
                     }
                     Err(error) => {
+                        self.last_error = 2; // ERROR_FILE_NOT_FOUND
                         self.path_note.push_str(&format!(" open=<{error}>"));
                         HleOutcome::Return(INVALID_HANDLE_VALUE)
                     }
@@ -2006,22 +2043,27 @@ impl HleDispatcher {
                 let resolved = self.mount.resolve(&path_str);
                 self.note_path(symbol, args.rcx, false, &path_str, &resolved);
                 if path_str.contains('\u{FFFD}') {
+                    self.last_error = 0;
                     self.path_note.push_str(" fffd=<bypass>");
                     return HleOutcome::Return(FILE_ATTRIBUTE_NORMAL);
                 }
                 let Ok(host_path) = resolved else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
                 };
                 match std::fs::metadata(&host_path) {
                     Ok(m) if m.is_dir() => {
+                        self.last_error = 0;
                         self.path_note.push_str(" meta=dir");
                         HleOutcome::Return(FILE_ATTRIBUTE_DIRECTORY)
                     }
                     Ok(_) => {
+                        self.last_error = 0;
                         self.path_note.push_str(" meta=file");
                         HleOutcome::Return(FILE_ATTRIBUTE_NORMAL)
                     }
                     Err(error) => {
+                        self.last_error = 2; // ERROR_FILE_NOT_FOUND
                         self.path_note.push_str(&format!(" meta=<{error}>"));
                         HleOutcome::Return(INVALID_FILE_ATTRIBUTES)
                     }
@@ -2029,28 +2071,34 @@ impl HleDispatcher {
             }
             "GetFileAttributesW" => {
                 let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     self.path_note = format!("api={symbol} va={:#x} <unreadable>", args.rcx);
                     return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
                 };
                 let resolved = self.mount.resolve(&path_str);
                 self.note_path(symbol, args.rcx, true, &path_str, &resolved);
                 if path_str.contains('\u{FFFD}') {
+                    self.last_error = 0;
                     self.path_note.push_str(" fffd=<bypass>");
                     return HleOutcome::Return(FILE_ATTRIBUTE_NORMAL);
                 }
                 let Ok(host_path) = resolved else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     return HleOutcome::Return(INVALID_FILE_ATTRIBUTES);
                 };
                 match std::fs::metadata(&host_path) {
                     Ok(m) if m.is_dir() => {
+                        self.last_error = 0;
                         self.path_note.push_str(" meta=dir");
                         HleOutcome::Return(FILE_ATTRIBUTE_DIRECTORY)
                     }
                     Ok(_) => {
+                        self.last_error = 0;
                         self.path_note.push_str(" meta=file");
                         HleOutcome::Return(FILE_ATTRIBUTE_NORMAL)
                     }
                     Err(error) => {
+                        self.last_error = 2; // ERROR_FILE_NOT_FOUND
                         self.path_note.push_str(&format!(" meta=<{error}>"));
                         HleOutcome::Return(INVALID_FILE_ATTRIBUTES)
                     }
@@ -2058,18 +2106,22 @@ impl HleDispatcher {
             }
             "GetFileAttributesExW" => {
                 let Ok(path_str) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     self.path_note = format!("api={symbol} va={:#x} <unreadable>", args.rcx);
                     return HleOutcome::Return(0);
                 };
                 let resolved = self.mount.resolve(&path_str);
                 self.note_path(symbol, args.rcx, true, &path_str, &resolved);
                 let Ok(host_path) = resolved else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     return HleOutcome::Return(0);
                 };
                 let Ok(meta) = std::fs::metadata(&host_path) else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     self.path_note.push_str(" meta=<none>");
                     return HleOutcome::Return(0);
                 };
+                self.last_error = 0;
                 self.path_note.push_str(if meta.is_dir() {
                     " meta=dir"
                 } else {
@@ -2090,6 +2142,7 @@ impl HleDispatcher {
             }
             "FindFirstFileW" | "FindFirstFileExW" => {
                 let Ok(pattern) = self.vm.read_utf16_z(args.rcx, 512) else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     self.path_note = format!("api={symbol} va={:#x} <unreadable>", args.rcx);
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
@@ -2102,9 +2155,11 @@ impl HleDispatcher {
                 self.note_path(symbol, args.rcx, true, &pattern, &resolved);
                 self.path_note.push_str(&format!(" trimmed={trimmed:?}"));
                 let Ok(dir_path) = resolved else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
                 let Ok(rd) = std::fs::read_dir(&dir_path) else {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     self.path_note.push_str(" dir=<none>");
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 };
@@ -2117,8 +2172,10 @@ impl HleDispatcher {
                     entries.push((name, is_dir, sz));
                 }
                 if entries.is_empty() {
+                    self.last_error = 2; // ERROR_FILE_NOT_FOUND
                     return HleOutcome::Return(INVALID_HANDLE_VALUE);
                 }
+                self.last_error = 0;
                 let (name, is_dir, sz) = entries[0].clone();
                 let data_va = if symbol == "FindFirstFileExW" { args.r8 } else { args.rdx };
                 self.write_find_data_w(data_va, &name, is_dir, sz);
@@ -2134,9 +2191,11 @@ impl HleDispatcher {
                     Some(item)
                 });
                 if let Some((name, is_dir, sz)) = next_entry {
+                    self.last_error = 0;
                     self.write_find_data_w(args.rdx, &name, is_dir, sz);
                     HleOutcome::Return(1)
                 } else {
+                    self.last_error = 18; // ERROR_NO_MORE_FILES
                     HleOutcome::Return(0)
                 }
             }

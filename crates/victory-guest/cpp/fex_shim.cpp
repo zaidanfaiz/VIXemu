@@ -175,7 +175,7 @@ VixemuFexHandle* vixemu_fex_create(uint32_t page_size, int32_t multiblock, const
     FEXCore::Config::Initialize();
     FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_MULTIBLOCK, h->multiblock ? "1" : "0");
-    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "0");
+    FEXCore::Config::Set(FEXCore::Config::CONFIG_TSOENABLED, "1");
     FEXCore::Config::Set(FEXCore::Config::CONFIG_DISABLETELEMETRY, "1");
 
     FEXCore::HostFeatures features{};
