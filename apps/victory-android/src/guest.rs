@@ -503,7 +503,20 @@ fn dispatch_hle_and_spawn_threads(
             && RET_TRACE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
                 .is_ok();
-        let noted = path_api || str_trace || mem_trace || ret_trace;
+        // The shader-cache verify reads a record and compares it with the
+        // object's own keys; the compare that fails is why the worker asserts.
+        // Only compares made inside that verifier are printed.
+        let cache_cmp = matches!(
+            entry.symbol.as_str(),
+            "strcmp" | "strncmp" | "memcmp" | "strcpy" | "memcpy"
+        ) && {
+            let mut ra = [0u8; 8];
+            hle.vm.read_bytes(cpu.rsp, &mut ra).is_ok() && {
+                let rva = u64::from_le_bytes(ra).wrapping_sub(hle.image_base);
+                (0x248_e3f0..0x248_e500).contains(&rva)
+            }
+        };
+        let noted = path_api || str_trace || mem_trace || ret_trace || cache_cmp;
         if hle.call_count <= 64 || first_unimpl || first_winmain || traced || noted || heartbeat || (is_milestone && hle.call_count <= 200_000) {
             let tag = if is_unimpl {
                 "UNIMPL"
@@ -511,6 +524,8 @@ fn dispatch_hle_and_spawn_threads(
                 "MILESTONE"
             } else if path_api {
                 "PATH"
+            } else if cache_cmp {
+                "CACHE"
             } else if str_trace {
                 "STR"
             } else if mem_trace {
@@ -526,7 +541,16 @@ fn dispatch_hle_and_spawn_threads(
             } else {
                 "HLE"
             };
-            let extra = if heartbeat {
+            let extra = if cache_cmp {
+                let a = hle.read_cstr_pub(args.rcx, 96);
+                let b = hle.read_cstr_pub(args.rdx, 96);
+                format!(
+                    " a={a:?} b={b:?} n={} ahex={} bhex={}",
+                    args.r8,
+                    hle.hex_bytes_pub(args.rcx, 16),
+                    hle.hex_bytes_pub(args.rdx, 16)
+                )
+            } else if heartbeat {
                 format!(" rate={rate}/s")
             } else if traced
                 && matches!(entry.symbol.as_str(), "_strnicmp" | "strncmp" | "strcmp" | "_stricmp")

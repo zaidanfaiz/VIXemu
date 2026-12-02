@@ -150,6 +150,7 @@ public:
         g_active_ctx->rcx = Frame->State.gregs[FEXCore::X86State::REG_R10];
         const uint32_t import_id = static_cast<uint32_t>(Frame->State.gregs[FEXCore::X86State::REG_RAX]);
         g_last_syscall = import_id;
+        const uint64_t rip_in = Frame->State.rip;
 
         int32_t action = VIXEMU_EXIT_THREAD_EXIT;
         if (g_active_cb != nullptr) {
@@ -159,6 +160,30 @@ public:
         Frame->State.gregs[FEXCore::X86State::REG_RAX] = g_active_ctx->rax;
         // Advance guest RIP past the 2-byte `syscall` (`0F 05`) onto `ret` (`C3`).
         Frame->State.rip += 2;
+        // A stub whose resumption lands anywhere but its own `ret` runs the next
+        // import's id instead, so the entry and exit RIP of the first calls and
+        // of the query-performance stub are recorded.
+        {
+            static std::atomic<uint32_t> logged{0};
+            const uint32_t n = logged.fetch_add(1, std::memory_order_relaxed);
+            if (n < 24 || (import_id == 21 && n < 40)) {
+                char sbuf[256];
+                int sn = snprintf(sbuf, sizeof(sbuf),
+                    "[SYSCALL] n=%u id=0x%x rip_in=0x%llx rip_out=0x%llx rax_in=0x%llx rax_out=0x%llx\n",
+                    n, import_id,
+                    static_cast<unsigned long long>(rip_in),
+                    static_cast<unsigned long long>(Frame->State.rip),
+                    static_cast<unsigned long long>(g_active_ctx->rcx),
+                    static_cast<unsigned long long>(g_active_ctx->rax));
+                if (sn > 0) {
+                    int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+                    if (fd >= 0) {
+                        (void)write(fd, sbuf, static_cast<size_t>(sn));
+                        close(fd);
+                    }
+                }
+            }
+        }
 
         if (action == VIXEMU_EXIT_THREAD_EXIT || action == VIXEMU_EXIT_FAULT) {
             g_exit_reason = action;
