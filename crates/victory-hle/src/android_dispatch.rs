@@ -51,6 +51,12 @@ pub enum HleOutcome {
     SleepMs { ms: u64, ret: u64 },
     /// Acquire a guest `CRITICAL_SECTION` / `SRWLOCK` outside the HLE mutex.
     EnterLock { addr: u64 },
+    /// Release `lock_addr`, wait on `cv_addr`, and re-acquire `lock_addr` outside the HLE mutex.
+    SleepCondVar {
+        cv_addr: u64,
+        lock_addr: u64,
+        timeout_ms: u64,
+    },
     /// Terminate the calling guest thread cleanly with `code`.
     ExitThread(u32),
     /// Terminate the guest process cleanly with `exit_code`.
@@ -98,7 +104,7 @@ pub struct HleDispatcher {
     /// Android guest session prints it beside the call in `vixemu.log`.
     pub path_note: String,
     start_time: Instant,
-    last_error: u32,
+    pub last_error: u32,
     next_thread_handle: u64,
     next_tid: u32,
     next_find_handle: u64,
@@ -1903,15 +1909,20 @@ impl HleDispatcher {
                 self.cs_locks.leave(args.rcx);
                 HleOutcome::Return(0)
             }
-            "InitializeConditionVariable" | "WakeConditionVariable" | "WakeAllConditionVariable" => {
+            "InitializeConditionVariable" => HleOutcome::Return(0),
+            "WakeConditionVariable" => {
+                self.cs_locks.wake_cv_one(args.rcx);
+                HleOutcome::Return(0)
+            }
+            "WakeAllConditionVariable" => {
+                self.cs_locks.wake_cv_all(args.rcx);
                 HleOutcome::Return(0)
             }
             "SleepConditionVariableSRW" | "SleepConditionVariableCS" => {
-                let ms = (args.r8 as u64).min(10);
-                if ms > 0 {
-                    HleOutcome::SleepMs { ms, ret: 1 }
-                } else {
-                    HleOutcome::Return(1)
+                HleOutcome::SleepCondVar {
+                    cv_addr: args.rcx,
+                    lock_addr: args.rdx,
+                    timeout_ms: u64::from(args.r8 as u32),
                 }
             }
             "InitOnceBeginInitialize" => {

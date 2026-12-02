@@ -33,7 +33,7 @@ static CONV_TRACE: AtomicU32 = AtomicU32::new(160);
 static STR_TRACE: AtomicU32 = AtomicU32::new(200);
 /// Block copies traced after startup: the path that stops the title is built
 /// by a copy, so the copy that introduces the unknown bytes names its source.
-static MEM_TRACE: AtomicU32 = AtomicU32::new(300);
+static MEM_TRACE: AtomicU32 = AtomicU32::new(0);
 /// String reads traced late in startup, with the caller's return address and
 /// the bytes just before it: the write that appends the path's tail happens
 /// between two of these calls with no import in between, so it is inline and
@@ -614,6 +614,22 @@ fn dispatch_hle_and_spawn_threads(
         HleOutcome::EnterLock { addr } => {
             cs_arc.enter(addr);
             cpu.rax = 0;
+            HleStep::Continue
+        }
+        HleOutcome::SleepCondVar {
+            cv_addr,
+            lock_addr,
+            timeout_ms,
+        } => {
+            let ok = cs_arc.sleep_cv(cv_addr, lock_addr, timeout_ms);
+            if !ok {
+                if let Ok(mut hle) = hle_arc.lock() {
+                    hle.last_error = 1460; // ERROR_TIMEOUT
+                }
+                cpu.rax = 0;
+            } else {
+                cpu.rax = 1;
+            }
             HleStep::Continue
         }
         HleOutcome::ExitThread(code) | HleOutcome::ExitProcess(code) => HleStep::Exit(code),

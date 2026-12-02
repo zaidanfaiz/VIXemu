@@ -320,12 +320,48 @@ impl RecursiveLock {
             }
         }
     }
+
+    fn leave_all(&self) -> u32 {
+        let me = std::thread::current().id();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == Some(me) {
+            let depth = guard.1;
+            guard.0 = None;
+            guard.1 = 0;
+            self.cv.notify_one();
+            depth
+        } else {
+            0
+        }
+    }
+
+    fn reenter(&self, depth: u32) {
+        let me = std::thread::current().id();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(owner) = guard.0 {
+            if owner == me {
+                guard.1 = guard.1.saturating_add(depth.max(1));
+                return;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.0 = Some(me);
+        guard.1 = depth.max(1);
+    }
 }
 
-/// Thread-safe table of guest Win32 critical sections & SRW locks keyed by guest VA.
+/// Generation-counted condition variable backing Win32 `CONDITION_VARIABLE` addresses.
+#[derive(Default)]
+struct GuestCondVar {
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+/// Thread-safe table of guest Win32 critical sections, SRW locks, and condition variables keyed by guest VA.
 #[derive(Default)]
 pub struct CriticalSectionTable {
     locks: Mutex<HashMap<u64, Arc<RecursiveLock>>>,
+    condvars: Mutex<HashMap<u64, Arc<GuestCondVar>>>,
 }
 
 impl CriticalSectionTable {
@@ -336,6 +372,11 @@ impl CriticalSectionTable {
     fn get_or_create(&self, addr: u64) -> Arc<RecursiveLock> {
         let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(guard.entry(addr).or_insert_with(|| Arc::new(RecursiveLock::default())))
+    }
+
+    fn get_or_create_cv(&self, addr: u64) -> Arc<GuestCondVar> {
+        let mut guard = self.condvars.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(guard.entry(addr).or_insert_with(|| Arc::new(GuestCondVar::default())))
     }
 
     pub fn enter(&self, addr: u64) {
@@ -370,6 +411,80 @@ impl CriticalSectionTable {
     pub fn delete(&self, addr: u64) {
         let mut guard = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&addr);
+    }
+
+    /// Atomically releases `lock_addr`, waits on `cv_addr` until woken or `timeout_ms`
+    /// elapses, and re-acquires `lock_addr` before returning.
+    ///
+    /// Returns `true` if woken (or if `timeout_ms == u32::MAX` spurious-wake capped at 50 ms),
+    /// and `false` if a finite timeout expired without a wake signal.
+    pub fn sleep_cv(&self, cv_addr: u64, lock_addr: u64, timeout_ms: u64) -> bool {
+        let cv = self.get_or_create_cv(cv_addr);
+        let lock = if lock_addr != 0 {
+            Some(self.get_or_create(lock_addr))
+        } else {
+            None
+        };
+
+        let mut seq_guard = cv.seq.lock().unwrap_or_else(|e| e.into_inner());
+        let initial_seq = *seq_guard;
+
+        // Release CS/SRW while still holding cv.seq so no Wake* call can race ahead of wait().
+        let depth = lock.as_ref().map(|l| l.leave_all()).unwrap_or(0);
+
+        let infinite = timeout_ms == u64::from(u32::MAX);
+        let wait_dur = if infinite {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(timeout_ms.min(50))
+        };
+
+        let woken = if wait_dur.is_zero() {
+            false
+        } else {
+            let deadline = Instant::now() + wait_dur;
+            loop {
+                if *seq_guard != initial_seq {
+                    break true;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break false;
+                }
+                let (next, res) = cv
+                    .cv
+                    .wait_timeout(seq_guard, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                seq_guard = next;
+                if *seq_guard != initial_seq {
+                    break true;
+                }
+                if res.timed_out() {
+                    break false;
+                }
+            }
+        };
+
+        // Drop cv.seq BEFORE re-acquiring lock_addr to preserve strict lock order.
+        drop(seq_guard);
+        if let Some(l) = lock {
+            l.reenter(depth);
+        }
+        woken || infinite
+    }
+
+    pub fn wake_cv_one(&self, cv_addr: u64) {
+        let cv = self.get_or_create_cv(cv_addr);
+        let mut guard = cv.seq.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.wrapping_add(1);
+        cv.cv.notify_one();
+    }
+
+    pub fn wake_cv_all(&self, cv_addr: u64) {
+        let cv = self.get_or_create_cv(cv_addr);
+        let mut guard = cv.seq.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.wrapping_add(1);
+        cv.cv.notify_all();
     }
 }
 
@@ -413,5 +528,34 @@ mod tests {
         assert_eq!(table.wait(h, Some(Duration::ZERO)), WaitResult::Signaled);
         assert!(table.reset(h));
         assert_eq!(table.wait(h, Some(Duration::ZERO)), WaitResult::TimedOut);
+    }
+
+    #[test]
+    fn sleep_cv_releases_critical_section_and_wakes_on_signal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use super::CriticalSectionTable;
+
+        let table = Arc::new(CriticalSectionTable::new());
+        let ready = Arc::new(AtomicBool::new(false));
+        let cs_va = 0x146e04e00u64;
+        let cv_va = 0x146e04df0u64;
+
+        let t2 = Arc::clone(&table);
+        let r2 = Arc::clone(&ready);
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            t2.enter(cs_va);
+            r2.store(true, Ordering::Release);
+            t2.wake_cv_all(cv_va);
+            t2.leave(cs_va);
+        });
+
+        table.enter(cs_va);
+        while !ready.load(Ordering::Acquire) {
+            assert!(table.sleep_cv(cv_va, cs_va, u64::from(u32::MAX)));
+        }
+        table.leave(cs_va);
+        worker.join().unwrap();
+        assert!(ready.load(Ordering::Acquire));
     }
 }
