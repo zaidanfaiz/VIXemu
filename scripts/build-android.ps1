@@ -12,6 +12,11 @@
     `-Assemble` then runs Gradle, and `-Install` pushes the result to a
     connected device with adb.
 
+    The C++ FEX shim (`crates\victory-guest\cpp\fex_shim.cpp`) is linked from a
+    prebuilt archive, so editing it needs
+    `.\scripts\build-fexcore-android.ps1` (or the shim-only compile in it)
+    before this script is run; a plain APK rebuild silently keeps the old shim.
+
     Examples:
         .\scripts\build-android.ps1
         .\scripts\build-android.ps1 -Assemble

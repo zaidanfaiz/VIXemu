@@ -26,6 +26,9 @@ thread_local int32_t g_exit_reason = VIXEMU_EXIT_THREAD_EXIT;
 thread_local VixemuCpuContext* g_active_ctx = nullptr;
 thread_local VixemuHleCallback g_active_cb = nullptr;
 thread_local void* g_active_userdata = nullptr;
+/// Import id of the last HLE call made on this thread, so a host fault inside
+/// the trampoline page names the import instead of only the stub address.
+thread_local uint32_t g_last_syscall = 0xFFFF'FFFFu;
 
 void copy_state_to_ctx(const FEXCore::Core::CPUState& state, VixemuCpuContext* ctx) {
     ctx->rax = state.gregs[FEXCore::X86State::REG_RAX];
@@ -70,18 +73,22 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
         // reached when a call it expected to succeed reported failure. Stopping
         // there ends the run at the first check that fails, so the trap is
         // reported and stepped over; a thread that keeps trapping is still
-        // stopped, after a bounded number of hits.
-        if (fd_info.Signal == SIGTRAP && op0 == 0xCC) {
+        // stopped, after a bounded number of hits. FEX reports `rip` already
+        // past the 1-byte breakpoint, so the byte behind it is checked too.
+        const bool at_int3 = op0 == 0xCC
+            || (rip > 0x10000 && *reinterpret_cast<const uint8_t*>(rip - 1) == 0xCC);
+        if (fd_info.Signal == SIGTRAP && at_int3) {
             static std::atomic<uint32_t> stepped{0};
             const uint32_t hit = stepped.fetch_add(1, std::memory_order_relaxed);
             if (hit < 64) {
                 char trap[256];
                 int tn = snprintf(trap, sizeof(trap),
-                    "[GUEST INT3] hit=%u rip=0x%llx rsp=0x%llx rax=0x%llx -> stepped over\n",
+                    "[GUEST INT3] hit=%u rip=0x%llx rsp=0x%llx rax=0x%llx step=%u -> stepped over\n",
                     hit,
                     static_cast<unsigned long long>(rip),
                     static_cast<unsigned long long>(rsp),
-                    static_cast<unsigned long long>(rax));
+                    static_cast<unsigned long long>(rax),
+                    op0 == 0xCC ? 1u : 0u);
                 if (tn > 0) {
                     int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
                     if (fd >= 0) {
@@ -89,7 +96,9 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                         close(fd);
                     }
                 }
-                frame->State.rip = rip + 1;
+                if (op0 == 0xCC) {
+                    frame->State.rip = rip + 1;
+                }
                 if (g_active_ctx != nullptr) {
                     copy_state_to_ctx(frame->State, g_active_ctx);
                 }
@@ -140,6 +149,7 @@ public:
         // saves Win64 Arg 1 (`rcx`) in `r10` and passes the import ID in `eax`.
         g_active_ctx->rcx = Frame->State.gregs[FEXCore::X86State::REG_R10];
         const uint32_t import_id = static_cast<uint32_t>(Frame->State.gregs[FEXCore::X86State::REG_RAX]);
+        g_last_syscall = import_id;
 
         int32_t action = VIXEMU_EXIT_THREAD_EXIT;
         if (g_active_cb != nullptr) {
@@ -483,7 +493,7 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
 #endif
         char buf[1024];
         int n = snprintf(buf, sizeof(buf),
-            "[GUEST FAULT] sig=%d pc=0x%llx (%s+0x%llx) insn=0x%08x addr=0x%llx guest_rip=0x%llx frame_rip=0x%llx guest_rsp=0x%llx\n"
+            "[GUEST FAULT] sig=%d pc=0x%llx (%s+0x%llx) insn=0x%08x addr=0x%llx guest_rip=0x%llx frame_rip=0x%llx guest_rsp=0x%llx lastsys=0x%x\n"
             "[GUEST REGS] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x4=0x%llx x5=0x%llx x6=0x%llx x7=0x%llx x8=0x%llx x28=0x%llx lr=%s+0x%llx\n",
             sig,
             static_cast<unsigned long long>(pc),
@@ -494,6 +504,7 @@ static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
             static_cast<unsigned long long>(grip),
             static_cast<unsigned long long>(frame_rip),
             static_cast<unsigned long long>(grsp),
+            g_last_syscall,
             static_cast<unsigned long long>(x0),
             static_cast<unsigned long long>(x1),
             static_cast<unsigned long long>(x2),
