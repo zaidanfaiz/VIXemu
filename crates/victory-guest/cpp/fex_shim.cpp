@@ -9,8 +9,10 @@
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <csetjmp>
 #include <memory>
 #include <mutex>
@@ -63,6 +65,36 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
         if (rip >= 0x10000) {
             const auto* p = reinterpret_cast<const uint8_t*>(rip);
             op0 = p[0]; op1 = p[1]; op2 = p[2]; op3 = p[3];
+        }
+        // The title's checked-failure path is `__debugbreak()`: a guest `int3`
+        // reached when a call it expected to succeed reported failure. Stopping
+        // there ends the run at the first check that fails, so the trap is
+        // reported and stepped over; a thread that keeps trapping is still
+        // stopped, after a bounded number of hits.
+        if (fd_info.Signal == SIGTRAP && op0 == 0xCC) {
+            static std::atomic<uint32_t> stepped{0};
+            const uint32_t hit = stepped.fetch_add(1, std::memory_order_relaxed);
+            if (hit < 64) {
+                char trap[256];
+                int tn = snprintf(trap, sizeof(trap),
+                    "[GUEST INT3] hit=%u rip=0x%llx rsp=0x%llx rax=0x%llx -> stepped over\n",
+                    hit,
+                    static_cast<unsigned long long>(rip),
+                    static_cast<unsigned long long>(rsp),
+                    static_cast<unsigned long long>(rax));
+                if (tn > 0) {
+                    int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+                    if (fd >= 0) {
+                        (void)write(fd, trap, static_cast<size_t>(tn));
+                        close(fd);
+                    }
+                }
+                frame->State.rip = rip + 1;
+                if (g_active_ctx != nullptr) {
+                    copy_state_to_ctx(frame->State, g_active_ctx);
+                }
+                return;
+            }
         }
         char buf[512];
         int n = snprintf(buf, sizeof(buf),

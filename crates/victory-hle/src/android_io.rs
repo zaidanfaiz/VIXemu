@@ -168,22 +168,51 @@ impl VirtualMount {
             }
         }
         let bytes = trimmed.as_bytes();
-        if bytes.len() < 2 || bytes[1] != b':' {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                format!("console path lacks drive prefix: {console_path}"),
-            ));
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            let Some(root) = self.drives.get(&drive) else {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    format!("unmounted console drive {drive}:"),
+                ));
+            };
+            return self.join(root, &trimmed[2..], console_path);
         }
-        let drive = (bytes[0] as char).to_ascii_uppercase();
-        let Some(root) = self.drives.get(&drive) else {
-            return Err(Error::new(
-                ErrorKind::NotFound,
-                format!("unmounted console drive {drive}:"),
-            ));
-        };
-        let rest = trimmed[2..].trim_start_matches(['\\', '/']);
+        // `platform:/shaders/v2`: a console device alias, not a drive. The title
+        // builds the name at runtime, so the folder is made beside the package
+        // drive on first use. A bare `name:` with no separator after the colon
+        // (`tcpip:`) is a device the title compares, not a path.
+        if let Some(colon) = trimmed.find(':') {
+            let (name, tail) = (&trimmed[..colon], &trimmed[colon + 1..]);
+            let named = name.len() >= 2
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            if named && (tail.starts_with('\\') || tail.starts_with('/')) {
+                let base = self
+                    .drives
+                    .get(&'G')
+                    .or_else(|| self.drives.values().next())
+                    .ok_or_else(|| {
+                        Error::new(ErrorKind::NotFound, format!("no mount for {name}:"))
+                    })?;
+                let root = base.join(name);
+                let _ = std::fs::create_dir_all(&root);
+                return self.join(&root, tail, console_path);
+            }
+        }
+        Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("console path lacks drive prefix: {console_path}"),
+        ))
+    }
+
+    /// `tail` under `root`, with the host's case-insensitive lookup, refusing
+    /// anything that would leave the mount.
+    fn join(&self, root: &Path, tail: &str, console_path: &str) -> io::Result<PathBuf> {
+        let rest = tail.trim_start_matches(['\\', '/']);
         let normalized = rest.replace('\\', "/");
-        let mut out = root.clone();
+        let mut out = root.to_path_buf();
         for comp in Path::new(&normalized).components() {
             match comp {
                 Component::Normal(seg) => {

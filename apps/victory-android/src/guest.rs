@@ -42,6 +42,7 @@ static RET_TRACE: AtomicU32 = AtomicU32::new(0);
 static READ_TRACE: AtomicU32 = AtomicU32::new(32);
 static DS_SUBMIT_TRACE: AtomicU32 = AtomicU32::new(40);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_HB_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCH_39F6: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WATCH_LOG: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
 static SEEN_WINMAIN: std::sync::OnceLock<Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
@@ -205,14 +206,27 @@ impl GuestSession {
 }
 
 fn append_log(log_path: &Path, line: &str) {
-    if let Some(parent) = log_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    // One handle for the run: opening, appending and closing per line costs a
+    // syscall pair on every printed line, and the log is the hot path when a
+    // milestone turns tracing on.
+    static FILE: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+    let Ok(mut slot) = FILE.lock() else {
+        return;
+    };
+    if slot.as_ref().map_or(true, |(path, _)| path != log_path) {
+        if let Some(parent) = log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        match OpenOptions::new().create(true).append(true).open(log_path) {
+            Ok(file) => *slot = Some((log_path.to_path_buf(), file)),
+            Err(_) => return,
+        }
+    }
+    if let Some((_, file)) = slot.as_mut() {
         let _ = writeln!(file, "[{secs}] {line}");
     }
 }
@@ -283,7 +297,9 @@ fn dispatch_hle_and_spawn_threads(
             hle.dispatch(&entry.dll, &entry.symbol, args)
         };
         let watch_va = hle.image_base.wrapping_add(0x74539f6);
-        if let Ok(cur) = hle.vm.read_u64(watch_va) {
+        if hle.call_count < 45_000
+            && let Ok(cur) = hle.vm.read_u64(watch_va)
+        {
             let prev = WATCH_39F6.swap(cur, Ordering::Relaxed);
             if cur != prev {
                 let mut b = [0u8; 32];
@@ -364,11 +380,18 @@ fn dispatch_hle_and_spawn_threads(
         let traced = POST_GI_TRACE
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
             .is_ok();
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let heartbeat = hle.call_count > 36_000
+        // The heartbeat needs a wall clock, and a clock read on every import
+        // call is pure overhead: sample it once every 256 calls instead.
+        let now_secs = if hle.call_count % 256 == 0 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let heartbeat = now_secs != 0
+            && hle.call_count > 36_000
             && now_secs.saturating_sub(LAST_HB_SECS.load(Ordering::Relaxed)) >= 2
             && LAST_HB_SECS
                 .compare_exchange(
@@ -378,7 +401,14 @@ fn dispatch_hle_and_spawn_threads(
                     Ordering::Relaxed,
                 )
                 .is_ok();
+        let rate = if heartbeat {
+            let prev = LAST_HB_CALLS.swap(hle.call_count, Ordering::Relaxed);
+            hle.call_count.saturating_sub(prev) / 2
+        } else {
+            0
+        };
         let first_winmain = hle.call_count >= 36_100
+            && hle.call_count < 120_000
             && SEEN_WINMAIN
                 .get_or_init(|| Mutex::new(HashSet::new()))
                 .lock()
@@ -496,7 +526,9 @@ fn dispatch_hle_and_spawn_threads(
             } else {
                 "HLE"
             };
-            let extra = if traced
+            let extra = if heartbeat {
+                format!(" rate={rate}/s")
+            } else if traced
                 && matches!(entry.symbol.as_str(), "_strnicmp" | "strncmp" | "strcmp" | "_stricmp")
             {
                 let s1 = hle.read_cstr_pub(args.rcx, 64);
