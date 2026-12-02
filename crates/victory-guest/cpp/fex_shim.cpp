@@ -346,6 +346,7 @@ extern "C" void __clear_cache(void* start, void* end) {
 #include <atomic>
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <ucontext.h>
@@ -354,6 +355,48 @@ extern "C" void __clear_cache(void* start, void* end) {
 static std::atomic<int> g_native_crash_seen{0};
 
 static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
+#if defined(__aarch64__)
+    // FEXCore TSO emits ARM64 STLR/LDAR/LDAPR instructions, which trap with SIGBUS
+    // (BUS_ADRALN) on unaligned accesses (or 16-byte-crossing accesses even with LSE2).
+    // Emulate the unaligned access with full memory barriers and advance PC by 4.
+    if (sig == SIGBUS && g_exit_jmp != nullptr && uctx != nullptr) {
+        auto& mc = reinterpret_cast<ucontext_t*>(uctx)->uc_mcontext;
+        const uint64_t bus_pc = static_cast<uint64_t>(mc.pc);
+        if (bus_pc >= 0x1000 && (bus_pc & 3) == 0) {
+            const uint32_t insn = *reinterpret_cast<const uint32_t*>(bus_pc);
+            const uint32_t op = insn & 0x3FFFFC00U;
+            const bool is_stlr = (op == 0x089FFC00U);
+            const bool is_ldar = (op == 0x08DFFC00U) || (op == 0x38BFFC00U);
+            if (is_stlr || is_ldar) {
+                const uint32_t size_bits = (insn >> 30) & 3U;
+                const size_t nbytes = static_cast<size_t>(1U) << size_bits;
+                const uint32_t rn = (insn >> 5) & 31U;
+                const uint32_t rt = insn & 31U;
+                const uint64_t ea = (rn == 31U)
+                    ? static_cast<uint64_t>(mc.sp)
+                    : static_cast<uint64_t>(mc.regs[rn]);
+                if (ea >= 0x10000) {
+                    if (is_stlr) {
+                        const uint64_t val = (rt == 31U) ? 0ULL : static_cast<uint64_t>(mc.regs[rt]);
+                        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                        std::memcpy(reinterpret_cast<void*>(ea), &val, nbytes);
+                        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    } else {
+                        uint64_t val = 0;
+                        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                        std::memcpy(&val, reinterpret_cast<const void*>(ea), nbytes);
+                        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                        if (rt != 31U) {
+                            mc.regs[rt] = val;
+                        }
+                    }
+                    mc.pc = bus_pc + 4;
+                    return;
+                }
+            }
+        }
+    }
+#endif
     uint64_t pc = 0;
 #if defined(__aarch64__)
     if (uctx != nullptr) {
