@@ -40,6 +40,7 @@ static MEM_TRACE: AtomicU32 = AtomicU32::new(300);
 /// only the code at that call site can name its source.
 static RET_TRACE: AtomicU32 = AtomicU32::new(800);
 static LAST_HB_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WATCH_39F6: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SEEN_WINMAIN: std::sync::OnceLock<Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
 
 /// Parsed launcher settings from `victory/launcher.cfg`.
@@ -278,6 +279,27 @@ fn dispatch_hle_and_spawn_threads(
         } else {
             hle.dispatch(&entry.dll, &entry.symbol, args)
         };
+        if let Ok(cur) = hle.vm.read_u64(0x1474539f6) {
+            let prev = WATCH_39F6.swap(cur, Ordering::Relaxed);
+            if cur != prev {
+                let mut b = [0u8; 32];
+                let hex = if hle.vm.read_bytes(0x1474539f6, &mut b).is_ok() {
+                    b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+                } else {
+                    String::new()
+                };
+                append_log(
+                    log_path,
+                    &format!(
+                        "[WATCH39F6] #{} {}!{} changed {prev:#x} -> {cur:#x} bytes={hex} chain={}",
+                        hle.call_count,
+                        entry.dll,
+                        entry.symbol,
+                        hle.stack_chain(cpu.rsp, 16),
+                    ),
+                );
+            }
+        }
         let is_unimpl = hle.unimplemented_calls > prev_unimpl;
         let first_unimpl = is_unimpl
             && seen_unimpl
@@ -693,6 +715,30 @@ fn run_guest_main(
         }
     };
 
+    {
+        WATCH_39F6.store(hle.vm.read_u64(0x1474539f6).unwrap_or(0), Ordering::Relaxed);
+        let mut pre = [0u8; 64];
+        if hle.vm.read_bytes(0x1474539e0, &mut pre).is_ok() {
+            let hex: String = pre.iter().map(|b| format!("{b:02x}")).collect();
+            append_log(log_path, &format!("[PREINIT] global_39e0@0x1474539e0: {hex}"));
+        }
+        if let Some(dir) = &game_dir
+            && let Ok(rd) = fs::read_dir(dir)
+        {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .map(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    let sz = e.metadata().map(|m| if m.is_dir() { "DIR".to_owned() } else { format!("{}B", m.len()) }).unwrap_or_default();
+                    format!("{n}({sz})")
+                })
+                .collect();
+            names.sort();
+            names.truncate(40);
+            append_log(log_path, &format!("[GAMEDIR] {}", names.join(", ")));
+        }
+    }
+
     let mut threads = ThreadPool::new();
     let main_thread = match threads.spawn(&mut hle.vm, DEFAULT_STACK_BYTES) {
         Ok(t) => t,
@@ -813,6 +859,10 @@ fn run_guest_main(
                 }
                 dump_va("worker_478", 0x144ffe1b0);
                 dump_va("global_e80", 0x1478f5e80);
+                dump_va("post_39e0", 0x1474539e0);
+                dump_va("caller_eb20", 0x14056eb20);
+                dump_va("caller_eb60", 0x14056eb60);
+                dump_va("cfw_8250", 0x1428c8250);
             }
             format!("{label}:FAULT CALLS:{calls}")
         }
