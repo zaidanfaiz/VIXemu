@@ -660,27 +660,29 @@ impl HleDispatcher {
         //         (`[rsp+0x28]`, where methods with five parameters put the
         //         interface pointer they hand back):
         //           for slot in (r9, [rsp+0x28]):
-        //               if slot is a canonical user address >= 4GiB and
-        //                  qword[slot] == 0: qword[slot] = this
+        //               if slot is inside this stack frame and qword[slot] == 0:
+        //                   qword[slot] = this
         //           return S_OK
-        //         The canonical test (bits 63..47 clear) rejects the flags,
-        //         enums and sign-extended sentinels that also arrive in these
-        //         slots. The earlier version shifted the pointer in place to
-        //         test it and then dereferenced the shifted value, so a fifth
-        //         argument of `0xffffffff_xxxxxxxx` faulted at `0xffffffff`
-        //         instead of being skipped. The null test leaves buffers the
-        //         caller already filled alone.
+        //         The frame test is what makes the probe safe. These slots also
+        //         carry flags, sizes and handles: a fifth argument of
+        //         `0xffffffff_xxxxxxxx` and another of `0x75e00000000` have both
+        //         been seen, and dereferencing either killed the guest. Restricting
+        //         the write to `[rsp, rsp+0x408)` keeps it to the caller's own
+        //         frame, where the out parameters actually live; a slot pointing
+        //         somewhere else is left alone instead of faulting. The null test
+        //         leaves buffers the caller already filled alone.
         let qi_code: [u8; 11] = [0x4D, 0x85, 0xC0, 0x74, 0x03, 0x49, 0x89, 0x08, 0x31, 0xC0, 0xC3];
         let ref_code: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
         // entry:  mov rax, r9; call fill
         //         mov rax, [rsp+0x28]; call fill
         //         xor eax, eax; ret
-        // fill:   mov r10, rax; shr r10, 63; jnz ret   (negative -> kernel space)
-        //         mov r10, rax; shr r10, 32; jz ret    (below 4GiB -> not guest)
+        // fill:   mov r10, rax; sub r10, rsp; cmp r10, 0x408; jae ret
+        //             (not in this frame -> leave it alone; also rejects the
+        //              wrapped offsets that pointers below rsp produce)
         //         cmp qword [rax], 0; jne ret; mov [rax], rcx; ret
         // `r10` is volatile under the Win64 ABI, so the guest's arguments and
         // `this` survive the probe.
-        let ok_code: [u8; 49] = [
+        let ok_code: [u8; 46] = [
             0x49, 0x8B, 0xC1, // mov  rax, r9
             0xE8, 0x0D, 0x00, 0x00, 0x00, // call fill
             0x48, 0x8B, 0x44, 0x24, 0x28, // mov  rax, [rsp+0x28]
@@ -688,11 +690,9 @@ impl HleDispatcher {
             0x31, 0xC0, // xor  eax, eax
             0xC3, // ret
             0x49, 0x89, 0xC2, // fill: mov r10, rax
-            0x49, 0xC1, 0xEA, 0x3F, // shr r10, 63
-            0x75, 0x12, // jnz  fill_ret
-            0x49, 0x89, 0xC2, // mov r10, rax
-            0x49, 0xC1, 0xEA, 0x20, // shr r10, 32
-            0x74, 0x09, // jz   fill_ret
+            0x49, 0x29, 0xE2, // sub  r10, rsp
+            0x49, 0x81, 0xFA, 0x08, 0x04, 0x00, 0x00, // cmp r10, 0x408
+            0x73, 0x09, // jae  fill_ret
             0x48, 0x83, 0x38, 0x00, // cmp  qword ptr [rax], 0
             0x75, 0x03, // jne  fill_ret
             0x48, 0x89, 0x08, // mov  [rax], rcx
