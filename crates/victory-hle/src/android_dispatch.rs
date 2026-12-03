@@ -3080,6 +3080,19 @@ impl HleDispatcher {
                 HleOutcome::Return(0)
             }
 
+            // --- Window system ---
+            // The title only needs a window object to exist so display and
+            // input initialisation complete; there is no host window manager
+            // behind it, so class registration and window creation hand back
+            // fixed non-zero tokens and the message queue stays empty.
+            "RegisterClassExA" | "RegisterClassExW" => HleOutcome::Return(0xC001),
+            "CreateWindowExA" | "CreateWindowExW" => HleOutcome::Return(0x0001_0001),
+            "ShowWindow" => HleOutcome::Return(1),
+            "DefWindowProcA" | "DefWindowProcW" => HleOutcome::Return(0),
+            "TranslateMessage" => HleOutcome::Return(1),
+            "DispatchMessageA" | "DispatchMessageW" => HleOutcome::Return(0),
+            "PeekMessageA" | "PeekMessageW" => HleOutcome::Return(0),
+
             // --- Fallback ---
             _ => {
                 self.unimplemented_calls += 1;
