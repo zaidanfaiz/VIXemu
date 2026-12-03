@@ -14,7 +14,7 @@ use victory_gpu::vulkan::Budget;
 use victory_guest::{
     CpuContext, DEFAULT_STACK_BYTES, ExitReason, FexConfig, HleStep, JitBackend,
     REQUIRED_PAGE_SIZE, ThreadPool, TrampolineTable, build_selftest_pe, create_backend,
-    has_native_fexcore, load_image_bytes, load_tls_template, map_image, register_probe,
+    has_native_fexcore, load_image_bytes, load_tls_template, map_image,
 };
 use victory_hle::android_dispatch::{DStorageStubs, HleCallArgs, HleDispatcher, HleOutcome, PendingThread};
 use victory_hle::android_sync::WaitResult;
@@ -885,42 +885,16 @@ fn run_guest_main(
         }
     };
 
-    // The shader-database check reports only `-1` and then breaks, so what it
-    // compared is only visible in front of the instructions that consume it.
-    // Each probe runs once, before the verifier has been evaluated for real.
-    {
-        const CHECK_PROBES: &[(u64, usize, &str)] = &[
-            (0x248f425, 3, "record-node"),
-            (0x248f43e, 2, "record-vs-key"),
-            (0x248f46b, 4, "record-stamp"),
-            (0x248f47c, 8, "no-record"),
-        ];
-        for (rva, len, label) in CHECK_PROBES {
-            let va = hle.image_base.wrapping_add(*rva);
-            let mut original = [0u8; 8];
-            if hle.vm.read_bytes(va, &mut original[..*len]).is_err() || original[0] == 0xCC {
-                continue;
-            }
-            // `int3` followed by NOPs keeps the following code decodable: the
-            // trap is stepped over onto the sled, which lands on the next
-            // instruction, so the probe never re-enters a translated block.
-            let mut sled = vec![0x90u8; *len];
-            sled[0] = 0xCC;
-            if hle.vm.write_bytes(va, &sled).is_ok() {
-                register_probe(va, u64::from_le_bytes(original), *len as u32);
-                append_log(
-                    log_path,
-                    &format!("[PROBE] {label} @rva+{rva:#x} original={:#04x} len={len}", original[0]),
-                );
-            }
-        }
-    }
+    // Probing this verifier is not safe: resuming mid-instruction confuses FEX's
+    // block cache, and the thread dies at a stack address before the check runs.
+    // The evidence a probe produced is already in the logs (node pointer, key
+    // `0x65F41EDD`, zeroed record buffer), so the bypass below is what carries
+    // start-up past the check.
 
     // Boot workaround: the title compares a stored shader-cache record with
     // its own build key and `__debugbreak()`s when they differ, which is an
     // unrecoverable stop in a console build. The check's result is forced to
-    // success so the rest of start-up can be exercised; the probes above still
-    // report what the record actually contains.
+    // success so the rest of start-up can be exercised.
     {
         const INIT_RESULT_PATCH: (u64, [u8; 3]) = (0x248dc46, [0x31, 0xf6, 0x90]);
         let va = hle.image_base.wrapping_add(INIT_RESULT_PATCH.0);
