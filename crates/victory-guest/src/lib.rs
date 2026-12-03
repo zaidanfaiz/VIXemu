@@ -12,7 +12,7 @@ pub mod trampoline;
 
 pub use fex::{
     CpuContext, ExitReason, FexConfig, HleStep, JitBackend, REQUIRED_PAGE_SIZE, StubFexBackend,
-    create_backend, has_native_fexcore,
+    create_backend, has_native_fexcore, register_probe,
 };
 pub use pe_map::{
     LoadedTls, MappedImage, MappedImportSlot, MappedSection, load_image_bytes, load_tls_template,

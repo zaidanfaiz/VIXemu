@@ -1231,6 +1231,25 @@ impl HleDispatcher {
                 }
                 HleOutcome::Return(0)
             }
+            "strstr" => {
+                if args.rcx == 0 || args.rdx == 0 {
+                    return HleOutcome::Return(0);
+                }
+                let needle = self.read_cstr(args.rdx, 512);
+                if needle.is_empty() {
+                    return HleOutcome::Return(args.rcx);
+                }
+                let haystack = self.read_cstr(args.rcx, 16384);
+                match haystack.find(&needle) {
+                    Some(index) => HleOutcome::Return(args.rcx + index as u64),
+                    None => HleOutcome::Return(0),
+                }
+            }
+            "isspace" => {
+                let c = args.rcx as u8;
+                let is_space = matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+                HleOutcome::Return(u64::from(is_space))
+            }
             "strrchr" => {
                 if args.rcx == 0 {
                     return HleOutcome::Return(0);
@@ -3009,6 +3028,21 @@ impl HleDispatcher {
                 HleOutcome::Return(0)
             }
             "D3D12GetDebugInterface" | "CreateDXGIFactory2" | "D3D12SerializeRootSignature" => {
+                HleOutcome::Return(0)
+            }
+
+            "__stdio_common_vsscanf" => {
+                // `__stdio_common_vsscanf(options, buffer, count, format,
+                // locale, va_list)`: the parser is not implemented, so the only
+                // useful evidence is what it was asked to read. The format and
+                // input name the setting whose parse produced nothing.
+                let buffer = self.read_cstr(args.rdx, 192);
+                let format = self.read_cstr(args.r9, 192);
+                let first = self.read_stack_arg(args, 0);
+                let second = self.read_stack_arg(args, 1);
+                self.path_note = format!(
+                    "api=vsscanf buf={buffer:?} fmt={format:?} a0={first:#x} a1={second:#x}"
+                );
                 HleOutcome::Return(0)
             }
 

@@ -24,6 +24,25 @@
 // handler above needs them to report the trap that ends a guest thread.
 static void vixemu_append_log(const char* text, int len);
 static bool vixemu_guest_readable(uint64_t value);
+
+/// A guest breakpoint the loader plants by overwriting one instruction with
+/// `int3`: the trap reports the state in front of the instruction, then the
+/// original byte is put back and RIP is rewound so it runs exactly once. This
+/// is how a check that fails inside guest code is observed without a debugger.
+struct VixemuProbeEntry {
+    uint64_t addr;
+    uint8_t original;
+};
+static VixemuProbeEntry g_probes[16];
+static std::atomic<uint32_t> g_probe_count{0};
+
+extern "C" void vixemu_probe_add(uint64_t addr, uint8_t original) {
+    const uint32_t index = g_probe_count.fetch_add(1, std::memory_order_relaxed);
+    if (index < 16) {
+        g_probes[index].addr = addr;
+        g_probes[index].original = original;
+    }
+}
 #endif
 
 namespace {
@@ -87,7 +106,21 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
         if (fd_info.Signal == SIGTRAP && at_int3) {
             static std::atomic<uint32_t> stepped{0};
             const uint32_t hit = stepped.fetch_add(1, std::memory_order_relaxed);
-            if (hit < 64) {
+            // A planted probe is single-shot: its byte is restored and RIP is
+            // rewound so the original instruction still executes.
+            const uint64_t trap_addr = op0 == 0xCC ? rip : rip - 1;
+            uint8_t restored = 0;
+            bool is_probe = false;
+            const uint32_t probe_count = g_probe_count.load(std::memory_order_relaxed);
+            for (uint32_t i = 0; i < probe_count && i < 16; ++i) {
+                if (g_probes[i].addr == trap_addr) {
+                    restored = g_probes[i].original;
+                    g_probes[i].addr = 0;
+                    is_probe = true;
+                    break;
+                }
+            }
+            if (hit < 64 || is_probe) {
                 const uint64_t rbx = frame->State.gregs[FEXCore::X86State::REG_RBX];
                 const uint64_t rcx = frame->State.gregs[FEXCore::X86State::REG_RCX];
                 const uint64_t rdx = frame->State.gregs[FEXCore::X86State::REG_RDX];
@@ -96,7 +129,8 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                 const uint64_t rbp = frame->State.gregs[FEXCore::X86State::REG_RBP];
                 char trap[512];
                 int tn = snprintf(trap, sizeof(trap),
-                    "[GUEST INT3] hit=%u rip=0x%llx rsp=0x%llx step=%u rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx -> stepped over\n",
+                    "[GUEST %s] hit=%u rip=0x%llx rsp=0x%llx step=%u rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx -> %s\n",
+                    is_probe ? "PROBE" : "INT3",
                     hit,
                     static_cast<unsigned long long>(rip),
                     static_cast<unsigned long long>(rsp),
@@ -107,7 +141,8 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                     static_cast<unsigned long long>(rdx),
                     static_cast<unsigned long long>(rsi),
                     static_cast<unsigned long long>(rdi),
-                    static_cast<unsigned long long>(rbp));
+                    static_cast<unsigned long long>(rbp),
+                    is_probe ? "restored and re-executed" : "stepped over");
                 vixemu_append_log(trap, tn);
                 // The failing check is a record comparison whose operands are
                 // the objects behind these registers; dumping them names the
@@ -139,7 +174,10 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                     mn += snprintf(mem + mn, sizeof(mem) - static_cast<size_t>(mn), "\n");
                     vixemu_append_log(mem, mn);
                 }
-                if (op0 == 0xCC) {
+                if (is_probe) {
+                    *reinterpret_cast<uint8_t*>(trap_addr) = restored;
+                    frame->State.rip = trap_addr;
+                } else if (op0 == 0xCC) {
                     frame->State.rip = rip + 1;
                 }
                 if (g_active_ctx != nullptr) {

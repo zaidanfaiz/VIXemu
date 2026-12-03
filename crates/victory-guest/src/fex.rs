@@ -178,6 +178,7 @@ mod native {
             userdata: *mut c_void,
         ) -> i32;
         fn vixemu_fex_destroy(handle: *mut VixemuFexHandle);
+        fn vixemu_probe_add(addr: u64, original: u8);
     }
 
     struct CallbackBox<'a> {
@@ -285,10 +286,25 @@ mod native {
             unsafe { vixemu_fex_destroy(self.handle.as_ptr()) };
         }
     }
+
+    /// Registers a single-shot breakpoint with the shim. The caller has already
+    /// written `int3` over the instruction at `addr`.
+    pub fn register_probe(addr: u64, original: u8) {
+        unsafe { vixemu_probe_add(addr, original) };
+    }
 }
 
 #[cfg(victory_fexcore)]
 pub use native::NativeFexBackend;
+
+/// Registers a single-shot guest breakpoint with the native shim. A stub build
+/// has no guest code to patch, so the registration is dropped there.
+pub fn register_probe(addr: u64, original: u8) {
+    #[cfg(victory_fexcore)]
+    native::register_probe(addr, original);
+    #[cfg(not(victory_fexcore))]
+    let _ = (addr, original);
+}
 
 /// Returns whether native `libFEXCore.a` was linked into this build.
 pub const fn has_native_fexcore() -> bool {

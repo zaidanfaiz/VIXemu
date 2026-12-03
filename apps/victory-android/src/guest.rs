@@ -14,7 +14,7 @@ use victory_gpu::vulkan::Budget;
 use victory_guest::{
     CpuContext, DEFAULT_STACK_BYTES, ExitReason, FexConfig, HleStep, JitBackend,
     REQUIRED_PAGE_SIZE, ThreadPool, TrampolineTable, build_selftest_pe, create_backend,
-    has_native_fexcore, load_image_bytes, load_tls_template, map_image,
+    has_native_fexcore, load_image_bytes, load_tls_template, map_image, register_probe,
 };
 use victory_hle::android_dispatch::{DStorageStubs, HleCallArgs, HleDispatcher, HleOutcome, PendingThread};
 use victory_hle::android_sync::WaitResult;
@@ -610,6 +610,8 @@ fn dispatch_hle_and_spawn_threads(
                     cpu.rsp,
                     hle.path_note
                 )
+            } else if entry.symbol == "__stdio_common_vsscanf" && !hle.path_note.is_empty() {
+                format!(" {}", hle.path_note)
             } else if entry.symbol == "QueryApiImpl" && args.rcx != 0 {
                 let mut g = [0u8; 16];
                 if hle.vm.read_bytes(args.rcx, &mut g).is_ok() {
@@ -882,6 +884,32 @@ fn run_guest_main(
             return;
         }
     };
+
+    // The shader-database check reports only `-1` and then breaks, so what it
+    // compared is only visible in front of the instructions that consume it.
+    // Each probe runs once, before the verifier has been evaluated for real.
+    {
+        const CHECK_PROBES: &[(u64, &str)] = &[
+            (0x248e425, "record-node"),
+            (0x248e43e, "record-vs-key"),
+            (0x248e46b, "record-stamp"),
+            (0x248e47c, "no-record"),
+        ];
+        for (rva, label) in CHECK_PROBES {
+            let va = hle.image_base.wrapping_add(*rva);
+            let mut original = [0u8; 1];
+            if hle.vm.read_bytes(va, &mut original).is_err() || original[0] == 0xCC {
+                continue;
+            }
+            if hle.vm.write_bytes(va, &[0xCC]).is_ok() {
+                register_probe(va, original[0]);
+                append_log(
+                    log_path,
+                    &format!("[PROBE] {label} @rva+{rva:#x} original={:#04x}", original[0]),
+                );
+            }
+        }
+    }
 
     {
         if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
