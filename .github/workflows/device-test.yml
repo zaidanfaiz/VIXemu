@@ -1,0 +1,127 @@
+name: Device test (arm64 phone)
+
+# Why this does not run on ubuntu-24.04-arm, in case the idea comes back:
+#
+#   1. Google does not publish an Android Emulator for linux-aarch64. The SDK
+#      repository (dl.google.com/android/repository/repository2-3.xml) ships
+#      `emulator-linux_x64`, `emulator-darwin_aarch64`, `emulator-darwin_x64`,
+#      `emulator-windows_x64` and `emulator-windows_aarch64`. There is no
+#      `emulator-linux_aarch64`, so `sdkmanager "emulator"` has nothing to
+#      install on an arm64 Linux host and android-emulator-runner cannot start.
+#   2. Cuttlefish needs /dev/kvm, and hosted runners do not expose nested
+#      virtualization.
+#   3. Even with a working device, the guest only reaches the code under test
+#      when the title's own files are mounted at /storage/emulated/0/GAMES/...
+#      A clean cloud device has no game directory, and the repository is
+#      GPL-only code with no game data for a reason.
+#
+# So the only host that can run this test is the one that already has both the
+# phone and the title files. Register that machine as a self-hosted runner and
+# the whole loop (build -> install -> boot -> pull log) becomes one button here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: 'Build the APK before installing it'
+        type: boolean
+        default: true
+      runs:
+        description: 'How many consecutive runs'
+        default: '1'
+      seconds:
+        description: 'Seconds to let the guest boot before the log is pulled'
+        default: '45'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: device-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  device:
+    # A push only runs this when the DEVICE_TESTS repository variable is "on",
+    # so a machine that is not always online does not leave queued jobs behind.
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.DEVICE_TESTS == 'on' }}
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Device
+        shell: pwsh
+        run: |
+          adb kill-server
+          adb start-server
+          adb devices -l
+          $serial = (adb devices) -match '^\S+\s+device$' | Select-Object -First 1
+          if (-not $serial) { throw 'no device attached: enable USB debugging or `adb connect <ip>:5555`' }
+
+      - name: Build
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.build }}
+        shell: pwsh
+        env:
+          VICTORY_FEXCORE_DIR: ${{ vars.VICTORY_FEXCORE_DIR }}
+        run: |
+          # Same script the developer runs; it needs the FEX prebuilt directory,
+          # which is a build input rather than a checked-in asset.
+          if (-not $env:VICTORY_FEXCORE_DIR) {
+            throw 'repository variable VICTORY_FEXCORE_DIR is not set (e.g. D:\src\fex-android-out)'
+          }
+          ./scripts/build-android.ps1 -Assemble -Diagnostics
+          if ($LASTEXITCODE -ne 0) { throw "build failed: $LASTEXITCODE" }
+
+      - name: Run
+        shell: pwsh
+        env:
+          RUNS: ${{ github.event_name == 'workflow_dispatch' && inputs.runs || '1' }}
+          SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.seconds || '45' }}
+          SKIP_INSTALL: ${{ github.event_name == 'workflow_dispatch' && !inputs.build }}
+        run: |
+          $deviceArgs = @(
+            '-Runs', $env:RUNS,
+            '-Seconds', $env:SECONDS,
+            '-OutDir', (Join-Path $PWD 'ci-logs')
+          )
+          if ($env:SKIP_INSTALL -eq 'true') { $deviceArgs += '-SkipInstall' }
+          ./scripts/android-auto.ps1 @deviceArgs
+
+      - name: Summarise
+        if: always()
+        shell: pwsh
+        run: |
+          $logs = Get-ChildItem ci-logs -Filter '*.txt' -ErrorAction SilentlyContinue
+          if (-not $logs) { return }
+          '## Device run' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          '' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          '| log | calls | faults | present | last fault |' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          '|---|---|---|---|---|' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          foreach ($log in $logs) {
+            $text = Get-Content $log -Raw
+            $calls = if ($text -match 'CALLS:(\d+)') { $Matches[1] } else { '?' }
+            $faults = ([regex]::Matches($text, 'GUEST FAULT')).Count
+            $present = ([regex]::Matches($text, '\[GPU\] present')).Count
+            $fault = ''
+            if ($text -match '(?m)^.*GUEST FAULT.*$') { $fault = $Matches[0].Trim() }
+            if ($fault.Length -gt 160) { $fault = $fault.Substring(0, 160) }
+            "| $($log.Name) | $calls | $faults | $present | ``$fault`` |" |
+              Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+          '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          Get-Content ($logs | Sort-Object LastWriteTime | Select-Object -Last 1) |
+            Select-Object -Last 40 | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-logs-${{ github.run_number }}
+          path: ci-logs/*.txt
+          if-no-files-found: warn
