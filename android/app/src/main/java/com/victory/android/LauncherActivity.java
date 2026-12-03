@@ -47,6 +47,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -1144,6 +1145,64 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    /** Bytes kept from each end when the log is too large to export whole. */
+    private static final int LOG_EXPORT_HEAD_BYTES = 1024 * 1024;
+    private static final int LOG_EXPORT_TAIL_BYTES = 1024 * 1024;
+
+    private static byte[] readLogRegion(File f, long offset, int length) throws IOException {
+        byte[] out = new byte[length];
+        try (FileInputStream fis = new FileInputStream(f)) {
+            long skipped = 0;
+            while (skipped < offset) {
+                long s = fis.skip(offset - skipped);
+                if (s <= 0) break;
+                skipped += s;
+            }
+            int off = 0;
+            byte[] buf = new byte[8192];
+            int n;
+            while (off < length && (n = fis.read(buf, 0, Math.min(buf.length, length - off))) > 0) {
+                System.arraycopy(buf, 0, out, off, n);
+                off += n;
+            }
+            if (off < length) {
+                byte[] trimmed = new byte[off];
+                System.arraycopy(out, 0, trimmed, 0, off);
+                return trimmed;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Boot-time rows (`[SYSCALL]`, `[CACHE]`, `[TRACE]`) sit at the head of the
+     * log while the fatal rows sit at the tail, so exporting only the tail threw
+     * away the evidence the run exists to collect. Short logs are exported
+     * whole; long ones keep both ends with the omitted byte count in between.
+     */
+    private String readLogForExport() {
+        File f = getLogFile();
+        if (!f.exists() || f.length() == 0) {
+            return "No runtime logs yet. Launch a game or Self-Test, then return here.";
+        }
+        try {
+            long len = f.length();
+            long cap = (long) LOG_EXPORT_HEAD_BYTES + LOG_EXPORT_TAIL_BYTES;
+            if (len <= cap) {
+                return new String(readLogRegion(f, 0, (int) len), StandardCharsets.UTF_8);
+            }
+            String head = new String(readLogRegion(f, 0, LOG_EXPORT_HEAD_BYTES), StandardCharsets.UTF_8);
+            String tail = new String(
+                    readLogRegion(f, len - LOG_EXPORT_TAIL_BYTES, LOG_EXPORT_TAIL_BYTES),
+                    StandardCharsets.UTF_8);
+            return head
+                    + "\n...[VIXemu: " + (len - cap) + " bytes omitted from the middle]...\n"
+                    + tail;
+        } catch (Exception e) {
+            return "Failed reading log: " + e.getMessage();
+        }
+    }
+
     private String readTailLog(int maxBytes) {
         File f = getLogFile();
         if (!f.exists() || f.length() == 0) {
@@ -1178,7 +1237,7 @@ public class LauncherActivity extends Activity {
             sb.append("Selected Exe: ").append(g.exe != null ? g.exe.getAbsolutePath() : "none").append("\n");
         }
         sb.append("------------------------------------------------------------\n");
-        sb.append(readTailLog(65536)).append("\n");
+        sb.append(readLogForExport()).append("\n");
         sb.append(collectRecentExitReasons());
 
         try {

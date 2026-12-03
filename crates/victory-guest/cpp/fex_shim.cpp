@@ -19,6 +19,13 @@
 #include <optional>
 #include <string>
 
+#if defined(__ANDROID__)
+// Defined with the crash logger at the bottom of this file; the sync-exception
+// handler above needs them to report the trap that ends a guest thread.
+static void vixemu_append_log(const char* text, int len);
+static bool vixemu_guest_readable(uint64_t value);
+#endif
+
 namespace {
 
 thread_local sigjmp_buf* g_exit_jmp = nullptr;
@@ -81,20 +88,56 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
             static std::atomic<uint32_t> stepped{0};
             const uint32_t hit = stepped.fetch_add(1, std::memory_order_relaxed);
             if (hit < 64) {
-                char trap[256];
+                const uint64_t rbx = frame->State.gregs[FEXCore::X86State::REG_RBX];
+                const uint64_t rcx = frame->State.gregs[FEXCore::X86State::REG_RCX];
+                const uint64_t rdx = frame->State.gregs[FEXCore::X86State::REG_RDX];
+                const uint64_t rsi = frame->State.gregs[FEXCore::X86State::REG_RSI];
+                const uint64_t rdi = frame->State.gregs[FEXCore::X86State::REG_RDI];
+                const uint64_t rbp = frame->State.gregs[FEXCore::X86State::REG_RBP];
+                char trap[512];
                 int tn = snprintf(trap, sizeof(trap),
-                    "[GUEST INT3] hit=%u rip=0x%llx rsp=0x%llx rax=0x%llx step=%u -> stepped over\n",
+                    "[GUEST INT3] hit=%u rip=0x%llx rsp=0x%llx step=%u rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx -> stepped over\n",
                     hit,
                     static_cast<unsigned long long>(rip),
                     static_cast<unsigned long long>(rsp),
+                    op0 == 0xCC ? 1u : 0u,
                     static_cast<unsigned long long>(rax),
-                    op0 == 0xCC ? 1u : 0u);
-                if (tn > 0) {
-                    int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-                    if (fd >= 0) {
-                        (void)write(fd, trap, static_cast<size_t>(tn));
-                        close(fd);
+                    static_cast<unsigned long long>(rbx),
+                    static_cast<unsigned long long>(rcx),
+                    static_cast<unsigned long long>(rdx),
+                    static_cast<unsigned long long>(rsi),
+                    static_cast<unsigned long long>(rdi),
+                    static_cast<unsigned long long>(rbp));
+                vixemu_append_log(trap, tn);
+                // The failing check is a record comparison whose operands are
+                // the objects behind these registers; dumping them names the
+                // strings that differ instead of only the trap address.
+                struct {
+                    const char* name;
+                    uint64_t value;
+                } const dumps[] = {
+                    {"rbx", rbx},
+                    {"rsi", rsi},
+                    {"rdi", rdi},
+                    {"rbp", rbp},
+                    {"rsp", rsp},
+                };
+                for (const auto& d : dumps) {
+                    if (!vixemu_guest_readable(d.value)) {
+                        continue;
                     }
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(d.value);
+                    char mem[512];
+                    int mn = snprintf(mem, sizeof(mem), "[INT3 MEM] %s=0x%llx", d.name,
+                        static_cast<unsigned long long>(d.value));
+                    if (mn <= 0) {
+                        continue;
+                    }
+                    for (int i = 0; i < 0x40 && mn + 4 < static_cast<int>(sizeof(mem)); ++i) {
+                        mn += snprintf(mem + mn, sizeof(mem) - static_cast<size_t>(mn), " %02x", bytes[i]);
+                    }
+                    mn += snprintf(mem + mn, sizeof(mem) - static_cast<size_t>(mn), "\n");
+                    vixemu_append_log(mem, mn);
                 }
                 if (op0 == 0xCC) {
                     frame->State.rip = rip + 1;
@@ -416,10 +459,46 @@ extern "C" void __clear_cache(void* start, void* end) {
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <ucontext.h>
 #include <unistd.h>
 
 static std::atomic<int> g_native_crash_seen{0};
+
+static void vixemu_append_log(const char* text, int len) {
+    if (text == nullptr || len <= 0) {
+        return;
+    }
+    int fd = open("/data/user/0/com.victory.android/files/victory/vixemu.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        (void)write(fd, text, static_cast<size_t>(len));
+        close(fd);
+    }
+}
+
+/// A guest pointer is a host pointer in this backend, so a dump can read it
+/// directly - but it can also be an unmapped or null value, and faulting inside
+/// the fault handler would lose the very state being reported. Only addresses
+/// whose page the kernel reports as mapped are dereferenced.
+static bool vixemu_guest_readable(uint64_t value) {
+    static const long page = sysconf(_SC_PAGESIZE);
+    if (value < 0x10000 || page <= 0) {
+        return false;
+    }
+    const uintptr_t page_mask = static_cast<uintptr_t>(page) - 1;
+    const uintptr_t first = static_cast<uintptr_t>(value) & ~page_mask;
+    const uintptr_t last = static_cast<uintptr_t>(value + 0x40) & ~page_mask;
+    unsigned char vec = 0;
+    if (mincore(reinterpret_cast<void*>(first), static_cast<size_t>(page), &vec) != 0) {
+        return false;
+    }
+    if (last != first) {
+        if (mincore(reinterpret_cast<void*>(last), static_cast<size_t>(page), &vec) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
 
 static void vixemu_crash_handler(int sig, siginfo_t* info, void* uctx) {
 #if defined(__aarch64__)
