@@ -31,6 +31,10 @@ const PROCESS_HEAP_HANDLE: u64 = 0x0000_0001_0000_0000;
 /// Size of one `XMem` physical page: the console allocator works in 64 KiB
 /// units, which is what the title's own bookkeeping divides byte sizes by.
 const XMEM_PAGE_SIZE: u64 = 0x1_0000;
+/// Lowest address the guest heap can hand out. Anything below is an integer
+/// argument (a flag, a count, a riid enum), never a pointer the title expects a
+/// result to be written through.
+const FIRST_GUEST_POINTER: u64 = 0x1_0000_0000;
 const XTASK_QUEUE_HANDLE: u64 = 0x0000_0003_0000_0000;
 
 /// Win64 fastcall register + stack snapshot for an HLE import call.
@@ -3045,19 +3049,20 @@ impl HleDispatcher {
                 HleOutcome::Return(0)
             }
             "D3D12ConfigureVirtualMemoryX" => HleOutcome::Return(0),
-            "D3D12CreateDevice" => {
+            // Every entry point that brings the D3D12 device up ends with an
+            // out parameter that receives it; which register carries that slot
+            // differs per variant (`ppDevice` is `r9` on the desktop API, the
+            // riid on the Xbox one where the slot moves to the stack). Filling
+            // every argument that is high enough to be a guest pointer covers
+            // all of them without the caller's exact prototype, and leaves the
+            // integer arguments (flags, counts, riid enums) alone.
+            "D3D12CreateDevice" | "D3D12CreateDeviceX" | "D3D12XboxCreateDevice" => {
                 let _ = self.d3d12.create_command_queue(0);
                 let dev = self.ensure_xgr_com_object();
-                if args.r9 != 0 {
-                    let _ = self.vm.write_u64(args.r9, dev);
-                }
-                HleOutcome::Return(0)
-            }
-            "D3D12CreateDeviceX" => {
-                let _ = self.d3d12.create_command_queue(0);
-                let dev = self.ensure_xgr_com_object();
-                if args.r8 != 0 {
-                    let _ = self.vm.write_u64(args.r8, dev);
+                for slot in [args.r8, args.r9, self.read_stack_arg(args, 0)] {
+                    if slot >= FIRST_GUEST_POINTER {
+                        let _ = self.vm.write_u64(slot, dev);
+                    }
                 }
                 HleOutcome::Return(0)
             }
