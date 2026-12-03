@@ -660,27 +660,43 @@ impl HleDispatcher {
         //         (`[rsp+0x28]`, where methods with five parameters put the
         //         interface pointer they hand back):
         //           for slot in (r9, [rsp+0x28]):
-        //               if slot >= 4GiB and qword[slot] == 0: qword[slot] = this
+        //               if slot is a canonical user address >= 4GiB and
+        //                  qword[slot] == 0: qword[slot] = this
         //           return S_OK
-        //         The address test rejects flags and riid enums, and the null
-        //         test leaves buffers the caller already filled alone.
+        //         The canonical test (bits 63..47 clear) rejects the flags,
+        //         enums and sign-extended sentinels that also arrive in these
+        //         slots. The earlier version shifted the pointer in place to
+        //         test it and then dereferenced the shifted value, so a fifth
+        //         argument of `0xffffffff_xxxxxxxx` faulted at `0xffffffff`
+        //         instead of being skipped. The null test leaves buffers the
+        //         caller already filled alone.
         let qi_code: [u8; 11] = [0x4D, 0x85, 0xC0, 0x74, 0x03, 0x49, 0x89, 0x08, 0x31, 0xC0, 0xC3];
         let ref_code: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
-        let ok_code: [u8; 41] = [
+        // entry:  mov rax, r9; call fill
+        //         mov rax, [rsp+0x28]; call fill
+        //         xor eax, eax; ret
+        // fill:   mov r10, rax; shr r10, 63; jnz ret   (negative -> kernel space)
+        //         mov r10, rax; shr r10, 32; jz ret    (below 4GiB -> not guest)
+        //         cmp qword [rax], 0; jne ret; mov [rax], rcx; ret
+        // `r10` is volatile under the Win64 ABI, so the guest's arguments and
+        // `this` survive the probe.
+        let ok_code: [u8; 49] = [
             0x49, 0x8B, 0xC1, // mov  rax, r9
-            0x48, 0xC1, 0xE8, 0x20, // shr  rax, 32
-            0x74, 0x09, // jz   +9
-            0x49, 0x83, 0x39, 0x00, // cmp  qword ptr [r9], 0
-            0x75, 0x03, // jne  +3
-            0x49, 0x89, 0x09, // mov  [r9], rcx
+            0xE8, 0x0D, 0x00, 0x00, 0x00, // call fill
             0x48, 0x8B, 0x44, 0x24, 0x28, // mov  rax, [rsp+0x28]
-            0x48, 0xC1, 0xE8, 0x20, // shr  rax, 32
-            0x74, 0x09, // jz   +9
-            0x48, 0x83, 0x38, 0x00, // cmp  qword ptr [rax], 0
-            0x75, 0x03, // jne  +3
-            0x48, 0x89, 0x08, // mov  [rax], rcx
+            0xE8, 0x03, 0x00, 0x00, 0x00, // call fill
             0x31, 0xC0, // xor  eax, eax
             0xC3, // ret
+            0x49, 0x89, 0xC2, // fill: mov r10, rax
+            0x49, 0xC1, 0xEA, 0x3F, // shr r10, 63
+            0x75, 0x12, // jnz  fill_ret
+            0x49, 0x89, 0xC2, // mov r10, rax
+            0x49, 0xC1, 0xEA, 0x20, // shr r10, 32
+            0x74, 0x09, // jz   fill_ret
+            0x48, 0x83, 0x38, 0x00, // cmp  qword ptr [rax], 0
+            0x75, 0x03, // jne  fill_ret
+            0x48, 0x89, 0x08, // mov  [rax], rcx
+            0xC3, // fill_ret: ret
         ];
         let _ = self.vm.write_bytes(page + 0x900, &qi_code);
         let _ = self.vm.write_bytes(page + 0x910, &ref_code);
@@ -2782,13 +2798,15 @@ impl HleDispatcher {
                 // The interface pointer comes back in whichever argument the
                 // caller reserved for it, and the title calls through it without
                 // checking that anything was written. Reporting `S_OK` while
-                // leaving the slot untouched made it call a stale stack value,
-                // so every argument that can be a guest pointer is filled and
-                // the chosen one is logged.
+                // leaving the slot untouched made it call a stale stack value.
+                // `r8` is the slot this title uses and `r9` is filled too, since
+                // some interfaces put it there. The fifth argument is logged but
+                // not written: in this call it is caller scratch, and dropping a
+                // pointer into it corrupts the frame.
                 let obj = self.ensure_xgr_com_object();
                 let stack = self.read_stack_arg(args, 0);
                 let mut filled = 0u64;
-                for slot in [args.r8, args.r9, stack] {
+                for slot in [args.r8, args.r9] {
                     if slot >= FIRST_GUEST_POINTER && self.vm.write_u64(slot, obj).is_ok() {
                         filled = slot;
                     }

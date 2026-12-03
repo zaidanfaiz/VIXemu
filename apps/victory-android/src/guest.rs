@@ -630,8 +630,8 @@ fn dispatch_hle_and_spawn_threads(
                     let d2 = u16::from_le_bytes([g[4], g[5]]);
                     let d3 = u16::from_le_bytes([g[6], g[7]]);
                     format!(
-                        " clsid={d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                        g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
+                        " clsid={d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x} {}",
+                        g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15], hle.path_note
                     )
                 } else {
                     String::new()
@@ -1137,6 +1137,11 @@ fn run_guest_main(
                         hle.stack_chain(ctx.rsp, 24),
                     ),
                 );
+                // The bytes the guest was actually executing. A fault whose rip
+                // lands a few bytes into a HLE stub is only diagnosable by
+                // looking at the instruction stream there: it says whether the
+                // guest jumped to a valid stub entry or into padding.
+                dump_va("rip", ctx.rip & !0xFu64);
                 if let Ok(ret_va) = hle.vm.read_u64(ctx.rsp.saturating_sub(8)) {
                     dump_va("ret_m8", ret_va);
                 }
