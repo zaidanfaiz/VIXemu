@@ -337,6 +337,25 @@ impl Renderer {
         self.extent
     }
 
+    /// The device and queue the guest's D3D12 bridge records into. Sharing this
+    /// device is what lets a command list the title submits reach the swap
+    /// chain above; a second Vulkan device would render into nothing.
+    pub fn device(&self) -> &ash::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> vk::Queue {
+        self.queue
+    }
+
+    pub fn queue_family(&self) -> u32 {
+        self.queue_family
+    }
+
+    pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
+        self.memory
+    }
+
     /// Updates the virtual/hardware gamepad snapshot rendered on the HUD.
     pub fn set_gamepad_config(&mut self, cfg: GamepadConfig) {
         self.gamepad_cfg = cfg;

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use victory_gpu::vulkan::Budget;
+use victory_gpu::vulkan::{Budget, Executor};
 use victory_guest::{
     CpuContext, DEFAULT_STACK_BYTES, ExitReason, FexConfig, HleStep, JitBackend,
     REQUIRED_PAGE_SIZE, ThreadPool, TrampolineTable, build_selftest_pe, create_backend,
@@ -107,7 +107,17 @@ pub struct GuestSession {
 }
 
 impl GuestSession {
-    pub fn probe(config_path: &Path, titles_dir: &Path, cache_dir: &Path, log_path: &Path) -> Self {
+    /// `executor` is the host Vulkan backend the title's D3D12 calls are meant
+    /// to land on. It is built from the renderer's own device, so a command
+    /// list the guest records can be presented by the swap chain the activity
+    /// already owns.
+    pub fn probe(
+        config_path: &Path,
+        titles_dir: &Path,
+        cache_dir: &Path,
+        log_path: &Path,
+        executor: Option<Executor>,
+    ) -> Self {
         let cfg = read_launcher_cfg(config_path);
         append_log(
             log_path,
@@ -178,6 +188,7 @@ impl GuestSession {
                     &log_path,
                     multiblock,
                     &status_clone,
+                    executor,
                 );
             })
             .ok();
@@ -808,6 +819,7 @@ fn run_guest_main(
     log_path: &Path,
     multiblock: bool,
     status: &Arc<Mutex<String>>,
+    executor: Option<Executor>,
 ) {
     let info = match ImageInfo::parse(pe_bytes) {
         Ok(i) => i,
@@ -819,6 +831,13 @@ fn run_guest_main(
     };
 
     let mut hle = HleDispatcher::new(VmBudget::phone(), IoBudget::phone(), Budget::phone());
+    if let Some(executor) = executor {
+        hle.d3d12.attach_executor(executor);
+        append_log(
+            log_path,
+            "[GPU] D3D12 bridge attached to the host Vulkan queue",
+        );
+    }
     if let Some(dir) = &game_dir
         && dir.is_dir()
     {

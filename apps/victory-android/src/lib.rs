@@ -135,11 +135,34 @@ impl Host {
                     height = extent.height,
                     "Vulkan host ready"
                 );
+                // The guest's D3D12 bridge has to record on the device the
+                // renderer already presents with; anything else would draw
+                // into a device nobody ever shows.
+                let executor = match unsafe {
+                    victory_gpu::vulkan::Executor::new(
+                        renderer.device(),
+                        renderer.queue(),
+                        renderer.queue_family(),
+                        renderer.memory_properties(),
+                        victory_gpu::vulkan::Budget::phone(),
+                        16,
+                        4 << 20,
+                    )
+                } {
+                    Ok(executor) => Some(executor),
+                    Err(error) => {
+                        boot::log_line(&format!(
+                            "[GPU ERROR] D3D12 executor init failed: {error:#}"
+                        ));
+                        None
+                    }
+                };
                 let session = guest::GuestSession::probe(
                     &boot::launcher_config(),
                     &boot::titles_dir(),
                     boot::cache_dir(),
                     &boot::runtime_log(),
+                    executor,
                 );
                 let init_status = session.current_status();
                 self.gamepad.set_config(launcher_cfg.gamepad);
