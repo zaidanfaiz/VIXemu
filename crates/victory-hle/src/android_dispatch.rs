@@ -636,7 +636,9 @@ impl HleDispatcher {
     /// entry point. Its vtable answers `S_OK` to everything, and a method whose
     /// null-pointer out argument (`r9`) is a guest address publishes the object
     /// there ΓÇö the title asserts on the interface pointers it reads back, so a
-    /// method that only reported success was not enough.
+    /// method that only reported success was not enough. Both the register form
+    /// (`r9`) and the stack form (`[rsp+0x28]`) are filled, because the
+    /// five-parameter methods put the slot on the stack.
     fn ensure_xgr_com_object(&mut self) -> u64 {
         if self.xgr_com_va != 0 {
             return self.xgr_com_va;
@@ -653,20 +655,32 @@ impl HleDispatcher {
         // +0x900: QueryInterface(this=rcx, riid=rdx, ppv=r8):
         //         test r8, r8; jz +3; mov [r8], rcx; xor eax, eax; ret
         // +0x910: AddRef / Release: mov eax, 1; ret
-        // +0x920: generic S_OK method that also fills a null out parameter:
-        //         mov rax, r9; shr rax, 32; jz ret
-        //         cmp qword [r9], 0; jne ret; mov [r9], rcx; xor eax, eax; ret
+        // +0x920: generic S_OK method that also fills a null out parameter,
+        //         whether it arrives in `r9` or as the first stack argument
+        //         (`[rsp+0x28]`, where methods with five parameters put the
+        //         interface pointer they hand back):
+        //           for slot in (r9, [rsp+0x28]):
+        //               if slot >= 4GiB and qword[slot] == 0: qword[slot] = this
+        //           return S_OK
+        //         The address test rejects flags and riid enums, and the null
+        //         test leaves buffers the caller already filled alone.
         let qi_code: [u8; 11] = [0x4D, 0x85, 0xC0, 0x74, 0x03, 0x49, 0x89, 0x08, 0x31, 0xC0, 0xC3];
         let ref_code: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
-        let ok_code: [u8; 21] = [
-            0x49, 0x89, 0xC1,       // mov  rax, r9
+        let ok_code: [u8; 41] = [
+            0x49, 0x8B, 0xC1, // mov  rax, r9
             0x48, 0xC1, 0xE8, 0x20, // shr  rax, 32
-            0x74, 0x09,             // jz   +9
+            0x74, 0x09, // jz   +9
             0x49, 0x83, 0x39, 0x00, // cmp  qword ptr [r9], 0
-            0x75, 0x03,             // jne  +3
-            0x49, 0x89, 0x09,       // mov  [r9], rcx
-            0x31, 0xC0,             // xor  eax, eax
-            0xC3,                   // ret
+            0x75, 0x03, // jne  +3
+            0x49, 0x89, 0x09, // mov  [r9], rcx
+            0x48, 0x8B, 0x44, 0x24, 0x28, // mov  rax, [rsp+0x28]
+            0x48, 0xC1, 0xE8, 0x20, // shr  rax, 32
+            0x74, 0x09, // jz   +9
+            0x48, 0x83, 0x38, 0x00, // cmp  qword ptr [rax], 0
+            0x75, 0x03, // jne  +3
+            0x48, 0x89, 0x08, // mov  [rax], rcx
+            0x31, 0xC0, // xor  eax, eax
+            0xC3, // ret
         ];
         let _ = self.vm.write_bytes(page + 0x900, &qi_code);
         let _ = self.vm.write_bytes(page + 0x910, &ref_code);
