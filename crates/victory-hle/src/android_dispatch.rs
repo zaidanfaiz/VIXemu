@@ -28,6 +28,9 @@ const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
 const FILE_ATTRIBUTE_NORMAL: u64 = 0x80;
 const PROCESS_HEAP_HANDLE: u64 = 0x0000_0001_0000_0000;
+/// Size of one `XMem` physical page: the console allocator works in 64 KiB
+/// units, which is what the title's own bookkeeping divides byte sizes by.
+const XMEM_PAGE_SIZE: u64 = 0x1_0000;
 const XTASK_QUEUE_HANDLE: u64 = 0x0000_0003_0000_0000;
 
 /// Win64 fastcall register + stack snapshot for an HLE import call.
@@ -1982,6 +1985,37 @@ impl HleDispatcher {
                 }
             }
             "GetProcessHeap" => HleOutcome::Return(PROCESS_HEAP_HANDLE),
+            "XMemAllocatePhysicalPages" => {
+                // `rcx` is the page-pool flag word, `rdx` an in/out page count
+                // and `r8` the allocation attributes. The console's physical
+                // pages have no host counterpart, so the backing is an ordinary
+                // guest allocation of the same size; the count is left as the
+                // caller set it, which is the value it verifies afterwards.
+                let pages = self.vm.read_u64(args.rdx).unwrap_or(0).max(1);
+                let bytes = pages.saturating_mul(XMEM_PAGE_SIZE);
+                let Ok(base) = self.vm.reserve(None, bytes, Protect::ReadWrite) else {
+                    return HleOutcome::Return(0);
+                };
+                if self.vm.commit(base, bytes, Protect::ReadWrite).is_err() {
+                    let _ = self.vm.release(base);
+                    return HleOutcome::Return(0);
+                }
+                self.heap_allocs.insert(base, bytes);
+                self.path_note = format!(
+                    "api=XMemAllocatePhysicalPages flags={:#x} pages={pages} base={base:#x}",
+                    args.rcx
+                );
+                HleOutcome::Return(1)
+            }
+            "XMemFreePhysicalPages" => {
+                let base = args.rcx;
+                if self.heap_allocs.remove(&base).is_some() {
+                    let _ = self.vm.release(base);
+                } else {
+                    self.path_note = format!("api=XMemFreePhysicalPages base={base:#x} <unknown>");
+                }
+                HleOutcome::Return(1)
+            }
             "HeapAlloc" | "XMemAlloc" | "XMemAllocDefault" => {
                 let (flags, bytes) = if symbol == "HeapAlloc" {
                     (args.rdx as u32, args.r8.max(16))
