@@ -2779,10 +2779,24 @@ impl HleDispatcher {
             | "UninitializeApiImpl"
             | "XErrorReport" => HleOutcome::Return(0),
             "QueryApiImpl" => {
+                // The interface pointer comes back in whichever argument the
+                // caller reserved for it, and the title calls through it without
+                // checking that anything was written. Reporting `S_OK` while
+                // leaving the slot untouched made it call a stale stack value,
+                // so every argument that can be a guest pointer is filled and
+                // the chosen one is logged.
                 let obj = self.ensure_xgr_com_object();
-                if args.r8 != 0 {
-                    let _ = self.vm.write_u64(args.r8, obj);
+                let stack = self.read_stack_arg(args, 0);
+                let mut filled = 0u64;
+                for slot in [args.r8, args.r9, stack] {
+                    if slot >= FIRST_GUEST_POINTER && self.vm.write_u64(slot, obj).is_ok() {
+                        filled = slot;
+                    }
                 }
+                self.path_note = format!(
+                    "QueryApiImpl obj={obj:#x} r8={:#x} r9={:#x} stack={stack:#x} filled={filled:#x}",
+                    args.r8, args.r9
+                );
                 HleOutcome::Return(0)
             }
             "XTaskQueueCreate" => {
