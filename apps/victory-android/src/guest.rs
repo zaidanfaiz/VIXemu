@@ -889,23 +889,28 @@ fn run_guest_main(
     // compared is only visible in front of the instructions that consume it.
     // Each probe runs once, before the verifier has been evaluated for real.
     {
-        const CHECK_PROBES: &[(u64, &str)] = &[
-            (0x248f425, "record-node"),
-            (0x248f43e, "record-vs-key"),
-            (0x248f46b, "record-stamp"),
-            (0x248f47c, "no-record"),
+        const CHECK_PROBES: &[(u64, usize, &str)] = &[
+            (0x248f425, 3, "record-node"),
+            (0x248f43e, 2, "record-vs-key"),
+            (0x248f46b, 4, "record-stamp"),
+            (0x248f47c, 8, "no-record"),
         ];
-        for (rva, label) in CHECK_PROBES {
+        for (rva, len, label) in CHECK_PROBES {
             let va = hle.image_base.wrapping_add(*rva);
-            let mut original = [0u8; 1];
-            if hle.vm.read_bytes(va, &mut original).is_err() || original[0] == 0xCC {
+            let mut original = [0u8; 8];
+            if hle.vm.read_bytes(va, &mut original[..*len]).is_err() || original[0] == 0xCC {
                 continue;
             }
-            if hle.vm.write_bytes(va, &[0xCC]).is_ok() {
-                register_probe(va, original[0]);
+            // `int3` followed by NOPs keeps the following code decodable: the
+            // trap is stepped over onto the sled, which lands on the next
+            // instruction, so the probe never re-enters a translated block.
+            let mut sled = vec![0x90u8; *len];
+            sled[0] = 0xCC;
+            if hle.vm.write_bytes(va, &sled).is_ok() {
+                register_probe(va, u64::from_le_bytes(original), *len as u32);
                 append_log(
                     log_path,
-                    &format!("[PROBE] {label} @rva+{rva:#x} original={:#04x}", original[0]),
+                    &format!("[PROBE] {label} @rva+{rva:#x} original={:#04x} len={len}", original[0]),
                 );
             }
         }

@@ -26,21 +26,27 @@ static void vixemu_append_log(const char* text, int len);
 static bool vixemu_guest_readable(uint64_t value);
 
 /// A guest breakpoint the loader plants by overwriting one instruction with
-/// `int3`: the trap reports the state in front of the instruction, then the
-/// original byte is put back and RIP is rewound so it runs exactly once. This
-/// is how a check that fails inside guest code is observed without a debugger.
+/// `int3` plus NOPs: the trap reports the state in front of the instruction and
+/// the original bytes are put back, so execution continues on the sled and lands
+/// at the next instruction boundary. This is how a check that fails inside guest
+/// code is observed without a debugger.
 struct VixemuProbeEntry {
     uint64_t addr;
-    uint8_t original;
+    uint64_t original;
+    uint32_t len;
 };
 static VixemuProbeEntry g_probes[16];
 static std::atomic<uint32_t> g_probe_count{0};
 
-extern "C" void vixemu_probe_add(uint64_t addr, uint8_t original) {
+/// Plants a probe: `addr` was overwritten with `int3` followed by `len - 1`
+/// NOPs, so stepping over the trap lands on the next real instruction without
+/// rewinding RIP (rewinding re-enters a block FEX already translated).
+extern "C" void vixemu_probe_add(uint64_t addr, uint64_t original, uint32_t len) {
     const uint32_t index = g_probe_count.fetch_add(1, std::memory_order_relaxed);
     if (index < 16) {
         g_probes[index].addr = addr;
         g_probes[index].original = original;
+        g_probes[index].len = len;
     }
 }
 #endif
@@ -109,12 +115,14 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
             // A planted probe is single-shot: its byte is restored and RIP is
             // rewound so the original instruction still executes.
             const uint64_t trap_addr = op0 == 0xCC ? rip : rip - 1;
-            uint8_t restored = 0;
+            uint64_t restored = 0;
+            uint32_t restored_len = 0;
             bool is_probe = false;
             const uint32_t probe_count = g_probe_count.load(std::memory_order_relaxed);
             for (uint32_t i = 0; i < probe_count && i < 16; ++i) {
                 if (g_probes[i].addr == trap_addr) {
                     restored = g_probes[i].original;
+                    restored_len = g_probes[i].len;
                     g_probes[i].addr = 0;
                     is_probe = true;
                     break;
@@ -129,12 +137,13 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                 const uint64_t rbp = frame->State.gregs[FEXCore::X86State::REG_RBP];
                 char trap[512];
                 int tn = snprintf(trap, sizeof(trap),
-                    "[GUEST %s] hit=%u rip=0x%llx rsp=0x%llx step=%u rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx -> %s\n",
+                    "[GUEST %s] hit=%u rip=0x%llx rsp=0x%llx step=%u len=%u rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx rsi=0x%llx rdi=0x%llx rbp=0x%llx -> %s\n",
                     is_probe ? "PROBE" : "INT3",
                     hit,
                     static_cast<unsigned long long>(rip),
                     static_cast<unsigned long long>(rsp),
                     op0 == 0xCC ? 1u : 0u,
+                    restored_len,
                     static_cast<unsigned long long>(rax),
                     static_cast<unsigned long long>(rbx),
                     static_cast<unsigned long long>(rcx),
@@ -142,7 +151,7 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                     static_cast<unsigned long long>(rsi),
                     static_cast<unsigned long long>(rdi),
                     static_cast<unsigned long long>(rbp),
-                    is_probe ? "restored and re-executed" : "stepped over");
+                    is_probe ? "restored" : "stepped over");
                 vixemu_append_log(trap, tn);
                 // The failing check is a record comparison whose operands are
                 // the objects behind these registers; dumping them names the
@@ -151,6 +160,7 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                     const char* name;
                     uint64_t value;
                 } const dumps[] = {
+                    {"rax", rax},
                     {"rbx", rbx},
                     {"rsi", rsi},
                     {"rdi", rdi},
@@ -175,8 +185,14 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                     vixemu_append_log(mem, mn);
                 }
                 if (is_probe) {
-                    *reinterpret_cast<uint8_t*>(trap_addr) = restored;
-                    frame->State.rip = trap_addr;
+                    // Put the instruction back; RIP stays past the `int3`, so
+                    // execution resumes on the NOPs that follow it.
+                    uint8_t* patch = reinterpret_cast<uint8_t*>(trap_addr);
+                    const uint32_t len = restored_len > 8 ? 8 : restored_len;
+                    for (uint32_t b = 0; b < len; ++b) {
+                        patch[b] = static_cast<uint8_t>((restored >> (8 * b)) & 0xFF);
+                    }
+                    frame->State.rip = op0 == 0xCC ? rip + 1 : rip;
                 } else if (op0 == 0xCC) {
                     frame->State.rip = rip + 1;
                 }
