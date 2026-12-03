@@ -916,6 +916,23 @@ fn run_guest_main(
         }
     }
 
+    // Boot workaround: the title compares a stored shader-cache record with
+    // its own build key and `__debugbreak()`s when they differ, which is an
+    // unrecoverable stop in a console build. The check's result is forced to
+    // success so the rest of start-up can be exercised; the probes above still
+    // report what the record actually contains.
+    {
+        const INIT_RESULT_PATCH: (u64, [u8; 3]) = (0x248dc46, [0x31, 0xf6, 0x90]);
+        let va = hle.image_base.wrapping_add(INIT_RESULT_PATCH.0);
+        let mut original = [0u8; 3];
+        if hle.vm.read_bytes(va, &mut original).is_ok()
+            && original == [0x48, 0x89, 0xc6]
+            && hle.vm.write_bytes(va, &INIT_RESULT_PATCH.1).is_ok()
+        {
+            append_log(log_path, "[BYPASS] shader-cache init result forced to success");
+        }
+    }
+
     {
         if let Ok(mut v) = WATCH_LOG.get_or_init(|| Mutex::new(Vec::new())).lock() {
             v.clear();
