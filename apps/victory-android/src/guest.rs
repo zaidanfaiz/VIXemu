@@ -513,7 +513,7 @@ fn dispatch_hle_and_spawn_threads(
             let mut ra = [0u8; 8];
             hle.vm.read_bytes(cpu.rsp, &mut ra).is_ok() && {
                 let rva = u64::from_le_bytes(ra).wrapping_sub(hle.image_base);
-                (0x248_e3f0..0x248_e500).contains(&rva)
+                (0x248_f3f0..0x248_f500).contains(&rva)
             }
         };
         let noted = path_api || str_trace || mem_trace || ret_trace || cache_cmp;
@@ -890,10 +890,10 @@ fn run_guest_main(
     // Each probe runs once, before the verifier has been evaluated for real.
     {
         const CHECK_PROBES: &[(u64, &str)] = &[
-            (0x248e425, "record-node"),
-            (0x248e43e, "record-vs-key"),
-            (0x248e46b, "record-stamp"),
-            (0x248e47c, "no-record"),
+            (0x248f425, "record-node"),
+            (0x248f43e, "record-vs-key"),
+            (0x248f46b, "record-stamp"),
+            (0x248f47c, "no-record"),
         ];
         for (rva, label) in CHECK_PROBES {
             let va = hle.image_base.wrapping_add(*rva);
