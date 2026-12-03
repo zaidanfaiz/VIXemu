@@ -632,6 +632,11 @@ impl HleDispatcher {
         page
     }
 
+    /// Builds the stand-in COM object handed to every Xbox runtime and D3D12
+    /// entry point. Its vtable answers `S_OK` to everything, and a method whose
+    /// null-pointer out argument (`r9`) is a guest address publishes the object
+    /// there ΓÇö the title asserts on the interface pointers it reads back, so a
+    /// method that only reported success was not enough.
     fn ensure_xgr_com_object(&mut self) -> u64 {
         if self.xgr_com_va != 0 {
             return self.xgr_com_va;
@@ -648,10 +653,21 @@ impl HleDispatcher {
         // +0x900: QueryInterface(this=rcx, riid=rdx, ppv=r8):
         //         test r8, r8; jz +3; mov [r8], rcx; xor eax, eax; ret
         // +0x910: AddRef / Release: mov eax, 1; ret
-        // +0x920: generic S_OK method: xor eax, eax; ret
+        // +0x920: generic S_OK method that also fills a null out parameter:
+        //         mov rax, r9; shr rax, 32; jz ret
+        //         cmp qword [r9], 0; jne ret; mov [r9], rcx; xor eax, eax; ret
         let qi_code: [u8; 11] = [0x4D, 0x85, 0xC0, 0x74, 0x03, 0x49, 0x89, 0x08, 0x31, 0xC0, 0xC3];
         let ref_code: [u8; 6] = [0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
-        let ok_code: [u8; 3] = [0x31, 0xC0, 0xC3];
+        let ok_code: [u8; 21] = [
+            0x49, 0x89, 0xC1,       // mov  rax, r9
+            0x48, 0xC1, 0xE8, 0x20, // shr  rax, 32
+            0x74, 0x09,             // jz   +9
+            0x49, 0x83, 0x39, 0x00, // cmp  qword ptr [r9], 0
+            0x75, 0x03,             // jne  +3
+            0x49, 0x89, 0x09,       // mov  [r9], rcx
+            0x31, 0xC0,             // xor  eax, eax
+            0xC3,                   // ret
+        ];
         let _ = self.vm.write_bytes(page + 0x900, &qi_code);
         let _ = self.vm.write_bytes(page + 0x910, &ref_code);
         let _ = self.vm.write_bytes(page + 0x920, &ok_code);
