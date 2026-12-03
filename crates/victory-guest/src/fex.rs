@@ -289,7 +289,8 @@ mod native {
 
     /// Registers a probe with the shim. The caller has already overwritten the
     /// instruction at `addr` with `int3` plus `len - 1` NOPs; `original` packs the
-    /// bytes it replaced (little-endian) so they can be restored on hit.
+    /// bytes it replaced (little-endian), and the trap turns the site into NOPs
+    /// so the instruction is skipped once it has been reported.
     pub fn register_probe(addr: u64, original: u64, len: u32) {
         unsafe { vixemu_probe_add(addr, original, len) };
     }

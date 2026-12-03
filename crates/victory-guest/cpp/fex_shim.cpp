@@ -26,10 +26,10 @@ static void vixemu_append_log(const char* text, int len);
 static bool vixemu_guest_readable(uint64_t value);
 
 /// A guest breakpoint the loader plants by overwriting one instruction with
-/// `int3` plus NOPs: the trap reports the state in front of the instruction and
-/// the original bytes are put back, so execution continues on the sled and lands
-/// at the next instruction boundary. This is how a check that fails inside guest
-/// code is observed without a debugger.
+/// `int3` plus NOPs: the trap reports the state in front of the instruction, and
+/// the site becomes a NOP sled so execution resumes at the next instruction
+/// boundary. This is how a check that fails inside guest code is observed
+/// without a debugger; the instruction itself is skipped.
 struct VixemuProbeEntry {
     uint64_t addr;
     uint64_t original;
@@ -151,7 +151,7 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                     static_cast<unsigned long long>(rsi),
                     static_cast<unsigned long long>(rdi),
                     static_cast<unsigned long long>(rbp),
-                    is_probe ? "restored" : "stepped over");
+                    is_probe ? "sled-skipped" : "stepped over");
                 vixemu_append_log(trap, tn);
                 // The failing check is a record comparison whose operands are
                 // the objects behind these registers; dumping them names the
@@ -185,12 +185,13 @@ static void vixemu_sync_exception_handler(void* /*ctx*/, void* frame_ptr) {
                     vixemu_append_log(mem, mn);
                 }
                 if (is_probe) {
-                    // Put the instruction back; RIP stays past the `int3`, so
-                    // execution resumes on the NOPs that follow it.
+                    // The probed instruction is skipped for the rest of the run:
+                    // leaving a solid NOP sled keeps every later entry into this
+                    // address decodable, and no stale FEX block is re-entered.
                     uint8_t* patch = reinterpret_cast<uint8_t*>(trap_addr);
                     const uint32_t len = restored_len > 8 ? 8 : restored_len;
                     for (uint32_t b = 0; b < len; ++b) {
-                        patch[b] = static_cast<uint8_t>((restored >> (8 * b)) & 0xFF);
+                        patch[b] = 0x90;
                     }
                     frame->State.rip = op0 == 0xCC ? rip + 1 : rip;
                 } else if (op0 == 0xCC) {
